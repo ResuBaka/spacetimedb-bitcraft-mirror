@@ -95,6 +95,16 @@ pub trait Datastore {
         index_id: IndexId,
         point: &AlgebraicValue,
     ) -> Result<Self::PointIndexIter<'a>>;
+
+    /// Bind the index once when probing many keys in this transaction. Stores
+    /// with transaction-local overlays can keep their normal lookup semantics.
+    fn bind_point_scan<'a>(
+        &'a self,
+        table: TableId,
+        index: IndexId,
+    ) -> Result<impl Fn(&AlgebraicValue) -> Result<Self::PointIndexIter<'a>>> {
+        Ok(move |point: &AlgebraicValue| self.index_scan_point(table, index, point))
+    }
 }
 
 pub trait DeltaStore {
