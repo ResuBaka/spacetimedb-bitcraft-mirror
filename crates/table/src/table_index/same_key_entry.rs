@@ -1,6 +1,5 @@
 use crate::{indexes::RowPointer, static_assert_size};
 use core::slice;
-use smallvec::SmallVec;
 use spacetimedb_data_structures::map::{hash_set, HashCollectionExt, HashSet};
 use spacetimedb_memory_usage::MemoryUsage;
 
@@ -8,51 +7,38 @@ use spacetimedb_memory_usage::MemoryUsage;
 /// that handles all the values for the same key,
 /// leaving the multimap to only have to care about the keys.
 ///
-/// For performance reasons,
-/// this is an enum
-/// that deals with a smaller number of values in the first variant
-/// and with a larger number in the second variant.
-#[derive(Debug, PartialEq, Eq)]
+/// Keep one or two pointers in the map itself. The larger collections only
+/// allocate for keys that need them; boxing the hash set keeps it from
+/// determining the size of every entry.
+#[derive(Debug, Default, Eq)]
 pub enum SameKeyEntry {
-    /// A small number of values.
-    ///
-    /// No ordering is kept between values.
-    /// This makes insertions into amortized `O(k)`
-    /// whereas deletions become `O(|values|)` instead.
-    /// This is acceptable as `|values|` is small
-    /// and because deleting from an array list is `O(n)` either way.
-    ///
-    /// This also represents the "no values" case,
-    /// although the multimap may want to delete the key in that case.
-    ///
-    /// Up to two values are represented inline here.
-    /// It's not profitable to represent this as a separate variant
-    /// as that would increase `size_of::<SameKeyEntry>()` by 8 bytes.
-    Small(SmallVec<[RowPointer; 2]>),
-
-    /// A large number of values.
-    ///
-    /// Used when the heap size of `Small` would exceed one standard page.
-    /// See [`SameKeyEntry::LARGE_AFTER_LEN`] for details.
-    ///
-    /// Note that using a `HashSet`, with `S = RandomState`,
-    /// entails that the iteration order is not deterministic.
-    /// This is observed when doing queries against the index.
-    Large(HashSet<RowPointer>),
+    #[default]
+    Empty,
+    One(RowPointer),
+    Two([RowPointer; 2]),
+    List(Vec<RowPointer>),
+    Large(Box<HashSet<RowPointer>>),
 }
 
-static_assert_size!(SameKeyEntry, 32);
+static_assert_size!(SameKeyEntry, 24);
 
-impl Default for SameKeyEntry {
-    fn default() -> Self {
-        Self::Small(<_>::default())
+impl PartialEq for SameKeyEntry {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Large(a), Self::Large(b)) => a == b,
+            (Self::Large(_), _) | (_, Self::Large(_)) => false,
+            // Spilled lists keep their capacity on deletion. Their contents
+            // compare like the original inline list, regardless of capacity.
+            _ => self.iter().eq(other.iter()),
+        }
     }
 }
 
 impl MemoryUsage for SameKeyEntry {
     fn heap_usage(&self) -> usize {
         match self {
-            Self::Small(x) => x.heap_usage(),
+            Self::Empty | Self::One(_) | Self::Two(_) => 0,
+            Self::List(x) => x.heap_usage(),
             Self::Large(x) => x.heap_usage(),
         }
     }
@@ -70,10 +56,18 @@ impl SameKeyEntry {
     /// As a consequence, the time complexity is `O(k)` amortized.
     pub(super) fn push(&mut self, val: RowPointer) {
         match self {
-            Self::Small(list) if list.len() <= Self::LARGE_AFTER_LEN => {
+            Self::Empty => *self = Self::One(val),
+            Self::One(first) => *self = Self::Two([*first, val]),
+            Self::Two(pair) => {
+                let mut list = Vec::with_capacity(4);
+                list.extend_from_slice(pair);
+                list.push(val);
+                *self = Self::List(list);
+            }
+            Self::List(list) if list.len() <= Self::LARGE_AFTER_LEN => {
                 list.push(val);
             }
-            Self::Small(list) => {
+            Self::List(list) => {
                 // Reconstruct into a set.
                 let mut set = HashSet::with_capacity(list.len() + 1);
                 set.extend(list.drain(..));
@@ -81,7 +75,7 @@ impl SameKeyEntry {
                 // Add `val`.
                 set.insert(val);
 
-                *self = Self::Large(set);
+                *self = Self::Large(Box::new(set));
             }
             Self::Large(set) => {
                 set.insert(val);
@@ -94,7 +88,24 @@ impl SameKeyEntry {
     /// Returns `(was_deleted, is_empty)`.
     pub(super) fn delete(&mut self, val: RowPointer) -> (bool, bool) {
         match self {
-            Self::Small(list) => {
+            Self::Empty => (false, true),
+            Self::One(ptr) if *ptr == val => {
+                *self = Self::Empty;
+                (true, true)
+            }
+            Self::One(_) => (false, false),
+            Self::Two([a, b]) => {
+                let remaining = if *a == val {
+                    *b
+                } else if *b == val {
+                    *a
+                } else {
+                    return (false, false);
+                };
+                *self = Self::One(remaining);
+                (true, false)
+            }
+            Self::List(list) => {
                 // The `list` is not sorted, so we have to do a linear scan first.
                 if let Some(idx) = list.iter().position(|v| *v == val) {
                     list.swap_remove(idx);
@@ -114,7 +125,10 @@ impl SameKeyEntry {
     /// Returns the number of entries for this key.
     pub(super) fn count(&self) -> usize {
         match self {
-            Self::Small(list) => list.len(),
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_) => 2,
+            Self::List(list) => list.len(),
             Self::Large(set) => set.len(),
         }
     }
@@ -122,7 +136,10 @@ impl SameKeyEntry {
     /// Returns an iterator over all the entries for this key.
     pub(super) fn iter(&self) -> SameKeyEntryIter<'_> {
         match self {
-            Self::Small(list) => SameKeyEntryIter::Small(list.iter()),
+            Self::Empty => Self::empty_iter(),
+            Self::One(ptr) => SameKeyEntryIter::Small(slice::from_ref(ptr).iter()),
+            Self::Two(pair) => SameKeyEntryIter::Small(pair.iter()),
+            Self::List(list) => SameKeyEntryIter::Small(list.iter()),
             Self::Large(set) => SameKeyEntryIter::Large(set.iter().into()),
         }
     }
@@ -196,5 +213,68 @@ impl<'a, OI: Iterator<Item = &'a SameKeyEntry>> Iterator for ManySameKeyEntryIte
             let inner = self.outer.next()?;
             self.inner = inner.iter();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_entries_delete_either_pointer_without_allocating() {
+        let first = RowPointer(0);
+        let second = RowPointer(u64::MAX);
+        for (remove, keep) in [(first, second), (second, first)] {
+            let mut entry = SameKeyEntry::default();
+            entry.push(first);
+            entry.push(second);
+            assert_eq!(entry.heap_usage(), 0);
+            assert_eq!(entry.iter().collect::<Vec<_>>(), [first, second]);
+            assert_eq!(entry.delete(RowPointer(7)), (false, false));
+            assert_eq!(entry.delete(remove), (true, false));
+            assert_eq!(entry.delete(remove), (false, false));
+            assert_eq!(entry.iter().collect::<Vec<_>>(), [keep]);
+            assert_eq!(entry.delete(keep), (true, true));
+            assert_eq!(entry.count(), 0);
+            assert_eq!(entry.iter().next(), None);
+        }
+    }
+
+    #[test]
+    fn spilled_entries_preserve_all_pointers() {
+        // Exercise both the first overflow and the list-to-set conversion.
+        for len in [3, SameKeyEntry::LARGE_AFTER_LEN + 1, SameKeyEntry::LARGE_AFTER_LEN + 2] {
+            let mut entry = SameKeyEntry::default();
+            let expected: Vec<_> = (0..len as u64).map(RowPointer).collect();
+            for &ptr in &expected {
+                entry.push(ptr);
+            }
+            assert!(entry.heap_usage() > 0);
+            let mut found: Vec<_> = entry.iter().collect();
+            found.sort_unstable();
+            assert_eq!(found, expected);
+            // Remove in insertion order so list deletion moves its last item.
+            for (i, ptr) in expected.into_iter().enumerate() {
+                assert_eq!(entry.delete(ptr), (true, i + 1 == len));
+                assert_eq!(entry.count(), len - i - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn shrinking_a_list_preserves_inline_equality_and_reuses_capacity() {
+        let mut pair = SameKeyEntry::default();
+        let mut spilled = SameKeyEntry::default();
+        for ptr in [RowPointer(1), RowPointer(2)] {
+            pair.push(ptr);
+            spilled.push(ptr);
+        }
+        spilled.push(RowPointer(3));
+        let capacity_bytes = spilled.heap_usage();
+        assert_eq!(spilled.delete(RowPointer(3)), (true, false));
+        assert_eq!(spilled, pair);
+        assert_eq!(spilled.heap_usage(), capacity_bytes);
+        spilled.push(RowPointer(4));
+        assert_eq!(spilled.heap_usage(), capacity_bytes);
     }
 }

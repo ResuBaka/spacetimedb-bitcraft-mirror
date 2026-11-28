@@ -18,10 +18,7 @@ use hashbrown::HashMap;
 pub struct HashIndex<K: Eq + Hash> {
     /// The map is backed by a `HashMap` for relating keys to values.
     ///
-    /// A value set is stored as a `SmallVec`.
-    /// This is an optimization over a `Vec<_>`
-    /// as we allow a single element to be stored inline
-    /// to improve performance for the common case of one element.
+    /// Up to two row pointers per key are stored inline.
     map: HashMap<K, SameKeyEntry, RandomState>,
     /// The memoized number of rows indexed in `self.map`.
     num_rows: usize,
