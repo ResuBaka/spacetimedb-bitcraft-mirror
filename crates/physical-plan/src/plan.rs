@@ -500,6 +500,7 @@ impl PhysicalPlan {
             .apply_rec::<IxScanFromPredicates>()?
             .apply_rec::<UniqueIxJoinRule>()?
             .apply_rec::<UniqueHashJoinRule>()?
+            .map(&crate::rules::select_prefix_scan)
             .introduce_semijoins(reqs)
             .apply_rec::<ComputePositions>()?;
 
@@ -2192,7 +2193,7 @@ mod tests {
             "k >= 2 and k < 0",
             "k > 18446744073709551615 and k <= 18446744073709551615",
             "k > 3 and v < 20",
-            "v > 3 and v < 9",
+            "v >= 3 and v <= 11",
         ] {
             assert!(
                 !plan_for(&db, pred).any(&|p| matches!(p, PhysicalPlan::IxScan(..))),
@@ -2200,6 +2201,10 @@ mod tests {
             );
         }
         let wide = plan_for(&db, "k >= 0 and k < 262144");
+        let secondary = plan_for(&db, "v > 2 and v <= 10");
+        assert!(
+            matches!(secondary.physical_plan(), PhysicalPlan::IxScan(ix, _) if matches!(ix.probe, IndexProbe::Range(..)))
+        );
         assert!(
             matches!(wide.physical_plan(), PhysicalPlan::IxScan(ix, _) if matches!(ix.probe, IndexProbe::Range(..)))
         );
@@ -2213,6 +2218,95 @@ mod tests {
             schemas: vec![Arc::new(Arc::new(hash).into())],
         };
         assert!(!plan_for(&hash_db, "k >= 0 and k < 64").any(&|p| matches!(p, PhysicalPlan::IxScan(..))));
+    }
+
+    #[test]
+    fn composite_integer_prefix_bounds_follow_declared_order() {
+        use std::ops::Bound::Included;
+        let table = schema(
+            TableId(1),
+            "t",
+            &[
+                ("suffix", AlgebraicType::U64),
+                ("x", AlgebraicType::I32),
+                ("z", AlgebraicType::I32),
+            ],
+            &[&[1, 2, 0]],
+            &[],
+            None,
+        );
+        let plan_for = |table, predicate| {
+            let db = SchemaViewer {
+                schemas: vec![Arc::new(table)],
+            };
+            compile_select(parse_and_type_sub(&format!("select * from t where {predicate}"), &db).unwrap())
+                .optimize()
+                .unwrap()
+        };
+        let key = |z: i32, suffix: u64| {
+            Included(value(AlgebraicValue::product(vec![
+                (-1i32).into(),
+                z.into(),
+                suffix.into(),
+            ])))
+        };
+        let prefix = plan_for(table.clone(), "z = -2 and x = -1");
+        let PhysicalPlan::IxScan(ix, _) = prefix.physical_plan() else {
+            panic!("{prefix:?}")
+        };
+        assert_eq!(ix.probe, IndexProbe::Range(key(-2, 0), key(-2, u64::MAX)));
+        let strip = plan_for(table.clone(), "x = -1 and z > -2 and z <= 5");
+        let PhysicalPlan::Filter(input, _) = strip.physical_plan() else {
+            panic!("{strip:?}")
+        };
+        let PhysicalPlan::IxScan(ix, _) = &**input else {
+            panic!("{input:?}")
+        };
+        assert_eq!(ix.probe, IndexProbe::Range(key(-2, 0), key(5, u64::MAX)));
+        for pred in ["z = 2", "x = -1 or z = 2", "x = -1 and z > 5 and z < -2"] {
+            assert!(
+                !plan_for(table.clone(), pred).any(&|p| matches!(p, PhysicalPlan::IxScan(..))),
+                "{pred}"
+            );
+        }
+        let full = plan_for(table.clone(), "suffix = 42 and x = -1 and z = -2");
+        assert!(
+            matches!(full.physical_plan(), PhysicalPlan::IxScan(ix, _) if matches!(ix.probe, IndexProbe::Point(_)))
+        );
+        let mut hash = (*table.inner()).clone();
+        hash.indexes[0].index_algorithm = IndexAlgorithm::Hash(spacetimedb_schema::def::HashAlgorithm {
+            columns: [ColId(1), ColId(2), ColId(0)].into_iter().collect(),
+        });
+        assert!(!plan_for(Arc::new(hash).into(), "x = -1").any(&|p| matches!(p, PhysicalPlan::IxScan(..))));
+    }
+
+    #[test]
+    fn unique_exact_key_wins_over_wider_nonunique_key() {
+        let table = schema(
+            TableId(1),
+            "t",
+            &[
+                ("a", AlgebraicType::U8),
+                ("b", AlgebraicType::U8),
+                ("id", AlgebraicType::U64),
+            ],
+            &[&[0, 1], &[2]],
+            &[&[2]],
+            None,
+        );
+        let db = SchemaViewer {
+            schemas: vec![Arc::new(table)],
+        };
+        let plan = compile_select(parse_and_type_sub("select * from t where a = 5 and b = 3 and id = 7", &db).unwrap())
+            .optimize()
+            .unwrap();
+        let PhysicalPlan::Filter(scan, _) = plan.physical_plan() else {
+            panic!("{plan:?}")
+        };
+        let PhysicalPlan::IxScan(ix, _) = &**scan else {
+            panic!("{scan:?}")
+        };
+        assert_eq!(ix.probe, IndexProbe::Point(value(7u64.into())));
     }
 
     /// Test single and multi-column index selections
@@ -2344,12 +2438,12 @@ mod tests {
         let lp = parse_and_type_sub(sql, &db).unwrap();
         let pp = compile_select(lp).optimize().unwrap();
 
-        // Do not select index on (y, z)
+        // Seek the y prefix of (y, z), including both extremes of z.
         match pp {
-            ProjectPlan::None(PhysicalPlan::Filter(input, PhysicalExpr::BinOp(BinOp::Eq, field, value))) => {
-                assert!(matches!(*input, PhysicalPlan::TableScan(..)));
-                assert!(matches!(*field, PhysicalExpr::Field(TupleField { field_pos: 2, .. })));
-                assert!(matches!(*value, PhysicalExpr::Value(AlgebraicValue::U8(1))));
+            ProjectPlan::None(PhysicalPlan::IxScan(IxScan { probe, .. }, _)) => {
+                let bound =
+                    |z: u8| std::ops::Bound::Included(value(AlgebraicValue::product(vec![1u8.into(), z.into()])));
+                assert_eq!(probe, IndexProbe::Range(bound(0), bound(u8::MAX)));
             }
             proj => panic!("unexpected plan: {proj:#?}"),
         };
