@@ -619,32 +619,30 @@ impl CommittedState {
             table: &mut Table,
             blob_store: &mut dyn BlobStore,
             row_ptrs_len: usize,
-            row_ptrs: impl Iterator<Item = RowPointer>,
+            mut row_ptrs: impl Iterator<Item = RowPointer>,
             truncates: &mut IntSet<TableId>,
         ) {
-            let mut deletes = Vec::with_capacity(row_ptrs_len);
-
-            // Note: we maintain the invariant that the delete_tables
-            // holds only committed rows which should be deleted,
-            // i.e. `RowPointer`s with `SquashedOffset::COMMITTED_STATE`,
-            // so no need to check before applying the deletes.
-            for row_ptr in row_ptrs {
-                debug_assert!(row_ptr.squashed_offset().is_committed_state());
-
-                // TODO: re-write `TxData` to remove `ProductValue`s
-                let pv = table
-                    .delete(blob_store, row_ptr, |row| row.to_product_value())
-                    .expect("Delete for non-existent row!");
-                deletes.push(pv);
+            if row_ptrs_len == 0 {
+                return;
             }
 
-            if !deletes.is_empty() {
-                let table_name = &table.get_schema().table_name;
-                tx_data.set_deletes_for_table(table_id, table_name, deletes.into());
-                let truncated = table.row_count == 0;
-                if truncated {
-                    truncates.insert(table_id);
-                }
+            // Drive collection with the known count so Arc allocates its final slice
+            // directly. The sparse bitmap iterator itself has no exact size hint.
+            let deletes = (0..row_ptrs_len)
+                .map(|_| {
+                    let row_ptr = row_ptrs.next().expect("delete count must match row pointers");
+                    debug_assert!(row_ptr.squashed_offset().is_committed_state());
+                    // TODO: re-write `TxData` to remove `ProductValue`s
+                    table
+                        .delete(blob_store, row_ptr, |row| row.to_product_value())
+                        .expect("Delete for non-existent row!")
+                })
+                .collect();
+            debug_assert!(row_ptrs.next().is_none());
+
+            tx_data.set_deletes_for_table(table_id, &table.get_schema().table_name, deletes);
+            if table.row_count == 0 {
+                truncates.insert(table_id);
             }
         }
 
