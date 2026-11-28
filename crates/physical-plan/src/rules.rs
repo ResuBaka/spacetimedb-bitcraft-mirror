@@ -35,6 +35,9 @@ use crate::plan::{
 /// Instead we leave it to the caller to determine how to proceed.
 const INVARIANT_VIOLATION: &str = "Invariant violation during query planning";
 
+mod composite_prefix;
+pub(crate) use composite_prefix::select_prefix_scan;
+
 pub trait RewriteRule {
     type Plan;
     type Info;
@@ -431,8 +434,11 @@ fn equality_term(expr: &PhysicalExpr, label: Label) -> Option<(ColId, PhysicalEx
 /// Each key can return at most one row. Without a histogram, avoid replacing
 /// a sequential scan with arbitrarily many nonsequential row fetches.
 const MAX_UNIQUE_WINDOW_KEYS: u64 = 262144;
+// A secondary key can have many postings. Limit this fallback to a short
+// run of adjacent keys; the unique-key budget is not a bound on postings.
+const MAX_NON_UNIQUE_WINDOW_KEYS: u64 = 8;
 
-fn unique_u64_window(schema: &TableSchema, label: Label, exprs: &[&PhysicalExpr]) -> Option<IxScanInfo> {
+fn bounded_u64_window(schema: &TableSchema, label: Label, exprs: &[&PhysicalExpr]) -> Option<IxScanInfo> {
     if exprs.len() < 2 {
         return None;
     }
@@ -441,9 +447,6 @@ fn unique_u64_window(schema: &TableSchema, label: Label, exprs: &[&PhysicalExpr]
             return None;
         };
         let col = tree.columns.as_singleton()?;
-        if !schema.is_unique(&tree.columns) {
-            return None;
-        }
         let mut lower = None;
         let mut upper = None;
         for (pos, expr) in exprs.iter().enumerate() {
@@ -469,7 +472,12 @@ fn unique_u64_window(schema: &TableSchema, label: Label, exprs: &[&PhysicalExpr]
         }
         let (lo, lower_pos) = lower?;
         let (hi, upper_pos) = upper?;
-        if hi.checked_sub(lo)? >= MAX_UNIQUE_WINDOW_KEYS {
+        let budget = if schema.is_unique(&tree.columns) {
+            MAX_UNIQUE_WINDOW_KEYS
+        } else {
+            MAX_NON_UNIQUE_WINDOW_KEYS
+        };
+        if hi.checked_sub(lo)? >= budget {
             return None;
         }
         let bound = |k| Bound::Included(PhysicalExpr::Value(AlgebraicValue::U64(k)));
@@ -510,6 +518,7 @@ impl RewriteRule for IxScanFromPredicates {
             .collect::<Vec<_>>();
 
         let mut best = None;
+        let mut best_rank = (false, 0);
         for index in &schema.indexes {
             let cols = index.index_algorithm.columns();
             let cols = cols.iter().collect::<Vec<_>>();
@@ -538,10 +547,13 @@ impl RewriteRule for IxScanFromPredicates {
                 probe: IndexProbe::Point(index_key_expr(key_parts)),
             };
 
-            if best
-                .as_ref()
-                .is_none_or(|best: &IxScanInfo| cols.len() > best.consumed_exprs.len())
-            {
+            // A complete unique key bounds the base scan to at most one row.
+            // Among equally selective guarantees, consume the most predicates.
+            let unique =
+                delta.is_none() && equality_terms.len() > 1 && schema.is_unique(&index.index_algorithm.columns());
+            let rank = (unique, cols.len());
+            if rank > best_rank {
+                best_rank = rank;
                 best = Some(candidate);
             }
         }
@@ -590,7 +602,7 @@ impl RewriteRule for IxScanFromPredicates {
             if delta.is_some() {
                 None
             } else {
-                unique_u64_window(schema, *label, &exprs)
+                bounded_u64_window(schema, *label, &exprs)
             }
         })
     }
