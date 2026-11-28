@@ -3638,7 +3638,15 @@ impl MutTxId {
     pub(super) fn delete_by_row_value(&mut self, table_id: TableId, rel: &ProductValue) -> Result<bool> {
         // Get commit table and page pool.
         let page_pool = &self.committed_state_write_lock.page_pool;
-        let (commit_table, ..) = self.committed_state_write_lock.get_table_and_blob_store(table_id)?;
+        let (commit_table, commit_blobs, ..) = self.committed_state_write_lock.get_table_and_blob_store(table_id)?;
+
+        // A committed hit needs only a delete table. Once an insert table
+        // exists, use the general lookup for both staged and committed rows.
+        if !self.tx_state.insert_tables.contains_key(&table_id)
+            && let Some(ptr) = commit_table.try_find_same_product(commit_blobs, rel)
+        {
+            return Ok(self.tx_state.get_delete_table_mut(table_id, commit_table).insert(ptr));
+        }
 
         // Temporarily insert the row into the tx insert table.
         let (tx_table, tx_blob_store, _) = self

@@ -2389,6 +2389,81 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn committed_delete_by_value_requires_the_whole_row() -> ResultTest<()> {
+        let (db, mut tx, table) = setup_table()?;
+        let original = u32_str_u32(1, "original", 10);
+        let replacement = u32_str_u32(1, "original", 20);
+        insert(&db, &mut tx, table, &original)?;
+        commit(&db, tx)?;
+
+        // Each attempt starts without a staging table so the direct lookup is eligible.
+        for missing in [&replacement, &u32_str_u32(2, "missing", 10)] {
+            let mut tx = begin_mut_tx(&db);
+            assert!(!tx.delete_by_row_value(table, missing)?);
+            assert_eq!(all_rows(&db, &tx, table), std::slice::from_ref(&original));
+            let _ = db.rollback_mut_tx(tx);
+        }
+        for invalid in [
+            product![1u32],
+            product![1u64, "original", 10u32],
+            product![AlgebraicValue::Min, "original", 10u32],
+            product![1u32, "original", false],
+        ] {
+            let mut tx = begin_mut_tx(&db);
+            assert_matches!(
+                tx.delete_by_row_value(table, &invalid),
+                Err(DatastoreError::Table(TableError::Bflatn(
+                    spacetimedb_table::bflatn_to::Error::WrongType(..)
+                )))
+            );
+            assert_eq!(all_rows(&db, &tx, table), std::slice::from_ref(&original));
+            let _ = db.rollback_mut_tx(tx);
+        }
+
+        let mut tx = begin_mut_tx(&db);
+        assert!(tx.delete_by_row_value(table, &original)?);
+        assert!(!tx.tx_state.insert_tables.contains_key(&table));
+        assert!(all_rows(&db, &tx, table).is_empty());
+        assert!(!tx.delete_by_row_value(table, &original)?);
+        insert(&db, &mut tx, table, &replacement)?;
+        assert!(!tx.delete_by_row_value(table, &original)?);
+        assert!(tx.delete_by_row_value(table, &replacement)?);
+        let _ = db.rollback_mut_tx(tx);
+
+        let mut tx = begin_mut_tx(&db);
+        assert!(tx.delete_by_row_value(table, &original)?);
+        let data = commit(&db, tx)?;
+        assert_eq!(data.deletes_for_table(table).unwrap(), &[original]);
+        assert!(data.inserts_for_table(table).unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn committed_delete_by_value_preserves_float_bits() -> ResultTest<()> {
+        let db = get_datastore()?;
+        let mut tx = begin_mut_tx(&db);
+        let schema = user_public_table(
+            [
+                ColumnSchema::for_test(0, "id", AlgebraicType::U32),
+                ColumnSchema::for_test(1, "value", AlgebraicType::F64),
+            ],
+            [IndexSchema::for_test("idx", BTreeAlgorithm::from(0))],
+            [ConstraintSchema::unique_for_test("unique", 0)],
+            [],
+            None,
+            None,
+        );
+        let table = db.create_table_mut_tx(&mut tx, schema)?;
+        let original = product![1u32, -0.0f64];
+        insert(&db, &mut tx, table, &original)?;
+        commit(&db, tx)?;
+        let mut tx = begin_mut_tx(&db);
+        assert!(!tx.delete_by_row_value(table, &product![1u32, 0.0f64])?);
+        assert!(tx.delete_by_row_value(table, &original)?);
+        Ok(())
+    }
+
     fn expect_index_err(res: Result<impl fmt::Debug>) -> IndexError {
         match res.expect_err("`res` should be an error") {
             DatastoreError::Index(err) => err,
