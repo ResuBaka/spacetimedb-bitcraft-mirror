@@ -212,10 +212,16 @@ static_assert_size!(TxDataTableEntry, 56);
 impl TxDataTableEntry {
     /// Create a new, empty `TxDataTableEntry` for `table_name`.
     pub fn new(table_name: TableName) -> Self {
+        // Arc::default() shares a single refcount across all writers. Give
+        // each thread its own empty allocation, reused across transactions.
+        thread_local! {
+            static EMPTY_ROWS: Arc<[ProductValue]> = [].into();
+        }
+        let empty = EMPTY_ROWS.try_with(Arc::clone).unwrap_or_default();
         Self {
             table_name,
-            inserts: [].into(),
-            deletes: [].into(),
+            inserts: empty.clone(),
+            deletes: empty,
             truncated: false,
             ephemeral: false,
         }
