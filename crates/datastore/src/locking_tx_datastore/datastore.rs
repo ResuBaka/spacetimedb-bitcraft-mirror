@@ -2030,6 +2030,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replacement_merge_preserves_postings_and_delta_images() -> ResultTest<()> {
+        let db = get_datastore()?;
+        let mut tx = begin_mut_tx(&db);
+        let schema = user_public_table(
+            [
+                ColumnSchema::for_test(0, "id", AlgebraicType::U64),
+                ColumnSchema::for_test(1, "group", AlgebraicType::U32),
+            ],
+            [
+                IndexSchema::for_test("pk", BTreeAlgorithm::from(0)),
+                IndexSchema::for_test("secondary", BTreeAlgorithm::from(1)),
+            ],
+            [ConstraintSchema::unique_for_test("unique", 0)],
+            [],
+            None,
+            None,
+        );
+        let table = db.create_table_mut_tx(&mut tx, schema)?;
+        let row = |id: u64, group: u32| product![id, group];
+        let snapshot_hash = |tx: &mut MutTxId| {
+            let table = tx.committed_state_write_lock.tables.get_mut(&table).unwrap();
+            table.iter_pages_with_hashes().exactly_one().ok().unwrap().0
+        };
+        let mut before = [row(1, 10), row(2, 20)];
+        let peer = row(3, 10);
+        for value in before.iter().chain([&peer]) {
+            insert(&db, &mut tx, table, value)?;
+        }
+        commit(&db, tx)?;
+        for after in [
+            [row(1, 20), row(2, 10)], // both secondary keys persist; unique keys swap slots
+            [row(4, 10), row(5, 30)], // one secondary key persists and the other changes
+            [row(6, 10), row(7, 10)], // duplicate secondary keys, including an untouched peer
+        ] {
+            let mut tx = begin_mut_tx(&db);
+            let old_hash = snapshot_hash(&mut tx);
+            assert_eq!(db.delete_by_rel_mut_tx(&mut tx, table, before.clone()), 2);
+            for value in &after {
+                insert(&db, &mut tx, table, value)?;
+            }
+            let data = commit(&db, tx)?;
+            assert!(data.tx_offset().is_some());
+            assert!(!data.entry_for(table).unwrap().truncated);
+            let deletes = data.deletes_for_table(table).unwrap();
+            let inserts = data.inserts_for_table(table).unwrap();
+            assert_eq!((deletes.len(), inserts.len()), (2, 2));
+            assert!(before.iter().all(|r| deletes.contains(r)));
+            assert!(after.iter().all(|r| inserts.contains(r)));
+
+            let mut tx = begin_mut_tx(&db);
+            assert_ne!(snapshot_hash(&mut tx), old_hash);
+            let expected = [&peer, &after[0], &after[1]];
+            for (col, keys) in [
+                (0u16, (1..=7u64).map(AlgebraicValue::from).collect_vec()),
+                (1u16, [10u32, 20, 30].map(AlgebraicValue::from).to_vec()),
+            ] {
+                for key in keys {
+                    let rows = db
+                        .iter_by_col_eq_mut_tx(&tx, table, col, &key)?
+                        .map(|r| r.to_product_value())
+                        .sorted()
+                        .collect_vec();
+                    assert!(rows.iter().eq(expected
+                        .into_iter()
+                        .filter(|r| r.elements[col as usize] == key)
+                        .sorted()));
+                }
+            }
+            let _ = db.rollback_mut_tx(tx);
+            before = after;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_unique_constraint_pre_commit() -> ResultTest<()> {
         let (datastore, mut tx, table_id) = setup_table()?;
         let row = u32_str_u32(0, "Foo", 18); // 0 will be ignored.
