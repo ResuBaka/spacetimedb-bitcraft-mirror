@@ -2354,6 +2354,41 @@ mod tests {
     }
 
     #[test]
+    fn compound_disjunction_index_selection() {
+        let db = SchemaViewer {
+            schemas: vec![Arc::new(schema(
+                TableId(1),
+                "t",
+                &[
+                    ("a", AlgebraicType::String),
+                    ("b", AlgebraicType::U8),
+                    ("id", AlgebraicType::U64),
+                ],
+                &[&[0, 1], &[2]],
+                &[&[2]],
+                None,
+            ))],
+        };
+        let plan_for = |pred| {
+            let sql = format!("select * from t where {pred}");
+            compile_select(parse_and_type_sub(&sql, &db).unwrap())
+                .optimize()
+                .unwrap()
+        };
+        let exact = plan_for("(a = 'one' and b = 1) or (b = 2 and a = 'two') or (b = 1 and a = 'one')");
+        assert!(matches!(exact.physical_plan(), PhysicalPlan::IxScan(ix, _)
+            if matches!(&ix.probe, IndexProbe::Points(keys) if keys.len() == 2)));
+        let residual = plan_for("(a = 'one' and b = 1 and id = 8) or (a = 'two' and b = 2 and id = 9)");
+        assert!(
+            matches!(residual.physical_plan(), PhysicalPlan::Filter(scan, _) if matches!(
+            &**scan, PhysicalPlan::IxScan(ix, _) if matches!(&ix.probe, IndexProbe::Points(keys)
+                if **keys == [AlgebraicValue::U64(8), AlgebraicValue::U64(9)])))
+        );
+        let incomplete = plan_for("(a = 'one' and id = 8) or b = 2");
+        assert!(!incomplete.any(&|op| matches!(op, PhysicalPlan::IxScan(..))));
+    }
+
+    #[test]
     fn limit() {
         let t_id = TableId(1);
 

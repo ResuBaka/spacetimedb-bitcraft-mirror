@@ -2822,6 +2822,38 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn compound_or_keeps_key_value_pairs_on_subscribe_and_update() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let client = client_id_from_u8(1);
+        let (sender, mut rx) = client_connection(client, &db);
+        let auth = AuthCtx::new(db.owner_identity(), client.identity);
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let id = db.create_table_for_test("t", &[("k", AlgebraicType::U8), ("v", AlgebraicType::U8)], &[0.into()])?;
+        let a = product![1u8, 5u8];
+        let b = product![2u8, 6u8];
+        let miss = product![1u8, 6u8];
+        commit_tx(&db, &subs, [], [(id, a.clone()), (id, b.clone()), (id, miss.clone())])?;
+        let sql = "select * from t where (k = 1 and v = 5) or (k = 2 and v = 6) or (k = 1 and v < 6)";
+        let metrics = subscribe_multi(&subs, auth, &[sql], sender, &mut 0).await?;
+        assert_eq!(metrics.index_seeks, 2);
+        assert_eq!(metrics.bytes_sent_to_clients, 4);
+        assert!(matches!(
+            rx.recv().await,
+            Some(OutboundMessage::V1(SerializableMessage::Subscription(_)))
+        ));
+        let new = product![1u8, 4u8];
+        commit_tx(
+            &db,
+            &subs,
+            [(id, a.clone()), (id, miss)],
+            [(id, new.clone()), (id, product![2u8, 5u8])],
+        )?;
+        let schema = ProductType::from([AlgebraicType::U8, AlgebraicType::U8]);
+        assert_tx_update_for_table(rx.recv(), id, &schema, [new], [a]).await;
+        Ok(())
+    }
+
     fn check_subscription_err(sql: &str, result: Option<OutboundMessage>) {
         if let Some(OutboundMessage::V1(SerializableMessage::Subscription(SubscriptionMessage {
             result: SubscriptionResult::Error(SubscriptionError { message, .. }),

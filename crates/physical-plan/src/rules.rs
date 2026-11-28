@@ -399,6 +399,8 @@ const MAX_EXACT_INDEX_COLS: usize = 3;
 
 pub(crate) struct IxScanFromPredicates;
 
+mod compound_or;
+
 pub(crate) struct IxScanInfo {
     index_id: IndexId,
     consumed_exprs: Vec<usize>,
@@ -439,7 +441,7 @@ impl RewriteRule for IxScanFromPredicates {
             TableScan {
                 schema,
                 limit: None,
-                delta: _,
+                delta,
             },
             label,
         ) = &**input
@@ -497,6 +499,11 @@ impl RewriteRule for IxScanFromPredicates {
                 let PhysicalExpr::LogOp(LogOp::Or, branches) = expr else {
                     return None;
                 };
+                if delta.is_none()
+                    && let Some(scan) = compound_or::select(schema, *label, branches, pos)
+                {
+                    return Some(scan);
+                }
                 let mut terms = branches.iter().map(|branch| equality_term(branch, *label));
                 let (col, PhysicalExpr::Value(first)) = terms.next()?? else {
                     return None;
