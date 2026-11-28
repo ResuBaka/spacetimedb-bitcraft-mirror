@@ -765,8 +765,17 @@ impl PipelinedIxJoin {
                 for_each_index_point(tx, self.source, self.rhs_table, self.rhs_index, &key, f)
             };
 
-        let probe_rhs = |u: &Tuple, bytes_scanned: &mut usize| -> Result<_> {
+        let mut bound = None;
+        let mut probe_rhs = |u: &Tuple, bytes_scanned: &mut usize| -> Result<_> {
             let key = eval_probe(&self.probe, u, params, bytes_scanned);
+            if matches!(self.source, IndexSource::Base) {
+                // Resolve lazily: an empty outer input does not touch the RHS.
+                let lookup = match &bound {
+                    Some(lookup) => lookup,
+                    None => bound.insert(tx.bind_point_scan(self.rhs_table, self.rhs_index)?),
+                };
+                return Ok(lookup(&key)?.next().map(Row::Ptr).map(Tuple::Row));
+            }
             first_index_point(tx, self.source, self.rhs_table, self.rhs_index, &key)
         };
 

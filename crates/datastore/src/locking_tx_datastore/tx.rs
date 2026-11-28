@@ -79,6 +79,15 @@ impl Datastore for TxId {
     ) -> anyhow::Result<Self::PointIndexIter<'a>> {
         self.with_index(table_id, index_id, |i| i.seek_point_via_algebraic_value(point))
     }
+
+    fn bind_point_scan<'a>(
+        &'a self,
+        table: TableId,
+        index: IndexId,
+    ) -> anyhow::Result<impl Fn(&AlgebraicValue) -> anyhow::Result<Self::PointIndexIter<'a>>> {
+        let bound = self.with_index(table, index, |i| i)?;
+        Ok(move |key: &AlgebraicValue| Ok(bound.seek_point_via_algebraic_value(key)))
+    }
 }
 
 impl StateView for TxId {
