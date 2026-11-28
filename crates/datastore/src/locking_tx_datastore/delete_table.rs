@@ -7,7 +7,7 @@ use spacetimedb_table::{
 /// A table recording which rows of a table in the [`CommittedState`] that have been deleted.
 pub struct DeleteTable {
     /// Keeps track of all the deleted row pointers.
-    deleted: Vec<Option<FixedBitSet>>,
+    deleted: DeletedRows,
     /// The number of deleted row pointers.
     ///
     /// This is stored for efficiency, but can be derived from `self.deleted` otherwise.
@@ -16,14 +16,26 @@ pub struct DeleteTable {
     fixed_row_size: Size,
 }
 
+enum DeletedRows {
+    // A transaction deleting a single row need not allocate slots up to its page index.
+    Inline(Option<RowPointer>),
+    // Once promoted, keep the bitsets for reuse even when rows are un-deleted.
+    Pages(Vec<Option<FixedBitSet>>),
+}
+
+// Like a bitset entry, an inline entry identifies a physical row in the committed table.
+fn committed_ptr(ptr: RowPointer, fixed_row_size: Size) -> RowPointer {
+    let offset = ptr.page_offset().0;
+    let slot_start = PageOffset(offset - offset % fixed_row_size.0);
+    RowPointer::new(false, ptr.page_index(), slot_start, SquashedOffset::COMMITTED_STATE)
+}
+
 impl MemoryUsage for DeleteTable {
     fn heap_usage(&self) -> usize {
-        let Self {
-            deleted,
-            len,
-            fixed_row_size,
-        } = self;
-        deleted.heap_usage() + len.heap_usage() + fixed_row_size.heap_usage()
+        match &self.deleted {
+            DeletedRows::Inline(_) => 0,
+            DeletedRows::Pages(pages) => pages.heap_usage(),
+        }
     }
 }
 
@@ -33,16 +45,22 @@ impl DeleteTable {
     /// The table is initially empty.
     pub fn new(fixed_row_size: Size) -> Self {
         Self {
-            deleted: <_>::default(),
+            deleted: DeletedRows::Inline(None),
             len: 0,
             fixed_row_size,
         }
     }
 
     /// Returns whether `ptr`, belonging to a table in [`CommittedState`], is recorded as deleted.
+    #[inline]
     pub fn contains(&self, ptr: RowPointer) -> bool {
-        let page_idx = ptr.page_index().idx();
-        match self.deleted.get(page_idx) {
+        let pages = match &self.deleted {
+            DeletedRows::Inline(single) => {
+                return single.is_some_and(|first| first == committed_ptr(ptr, self.fixed_row_size))
+            }
+            DeletedRows::Pages(pages) => pages,
+        };
+        match pages.get(ptr.page_index().idx()) {
             Some(Some(set)) => set.get(ptr.page_offset() / self.fixed_row_size),
             _ => false,
         }
@@ -51,57 +69,69 @@ impl DeleteTable {
     /// Marks `ptr`, belonging to a table in [`CommittedState`], as deleted.
     ///
     /// Returns `true` if `ptr` was not previously marked.
+    #[inline]
     pub fn insert(&mut self, ptr: RowPointer) -> bool {
-        let fixed_row_size = self.fixed_row_size;
-        let page_idx = ptr.page_index().idx();
-        let bitset_idx = ptr.page_offset() / fixed_row_size;
-
-        let new_set = || {
-            let mut bs = FixedBitSet::new(max_rows_in_page(fixed_row_size));
-            bs.set(bitset_idx, true);
-            bs
+        let pages = match &mut self.deleted {
+            DeletedRows::Inline(slot @ None) => {
+                *slot = Some(committed_ptr(ptr, self.fixed_row_size));
+                self.len = 1;
+                return true;
+            }
+            DeletedRows::Inline(Some(first)) => {
+                if *first == committed_ptr(ptr, self.fixed_row_size) {
+                    return false;
+                }
+                self.deleted = Self::promote(self.fixed_row_size, *first, ptr);
+                self.len = 2;
+                return true;
+            }
+            DeletedRows::Pages(pages) => pages,
         };
+        let added = Self::insert_in_pages(pages, self.fixed_row_size, ptr);
+        self.len += usize::from(added);
+        added
+    }
 
-        match self.deleted.get_mut(page_idx) {
-            // Already got a bitset for this page, just set the bit.
-            Some(Some(set)) => {
-                let added = !set.get(bitset_idx);
-                set.set(bitset_idx, true);
-                if added {
-                    self.len += 1;
-                }
-                added
-            }
-            // No bitset yet, initialize the slot with a new one.
-            Some(slot) => {
-                *slot = Some(new_set());
-                self.len += 1;
-                true
-            }
-            // We haven't reached this page index before,
-            // Make uninitialized slots for all the pages before this one
-            // that do not have bitsets.
-            // Add an initialized bitset for this page index.
-            None => {
-                let pages = self.deleted.len();
-                let after = 1 + page_idx;
-                self.deleted.reserve(after - pages);
-                for _ in pages..page_idx {
-                    self.deleted.push(None);
-                }
-                self.deleted.push(Some(new_set()));
-                self.len += 1;
-                true
-            }
+    #[cold]
+    fn promote(fixed_row_size: Size, first: RowPointer, second: RowPointer) -> DeletedRows {
+        let last_page = first.page_index().max(second.page_index());
+        let mut pages = Vec::with_capacity(last_page.idx() + 1);
+        Self::insert_in_pages(&mut pages, fixed_row_size, first);
+        Self::insert_in_pages(&mut pages, fixed_row_size, second);
+        DeletedRows::Pages(pages)
+    }
+
+    #[inline]
+    fn insert_in_pages(pages: &mut Vec<Option<FixedBitSet>>, fixed_row_size: Size, ptr: RowPointer) -> bool {
+        let page_idx = ptr.page_index().idx();
+        if pages.len() <= page_idx {
+            pages.resize_with(page_idx + 1, || None);
         }
+        let set = pages[page_idx].get_or_insert_with(|| FixedBitSet::new(max_rows_in_page(fixed_row_size)));
+        let idx = ptr.page_offset() / fixed_row_size;
+        let added = !set.get(idx);
+        set.set(idx, true);
+        added
     }
 
     /// Un-marks `ptr`, belonging to a table in [`CommittedState`], as deleted.
+    #[inline]
     pub fn remove(&mut self, ptr: RowPointer) -> bool {
+        let pages = match &mut self.deleted {
+            DeletedRows::Inline(single) => {
+                if !single.is_some_and(|first| first == committed_ptr(ptr, self.fixed_row_size)) {
+                    return false;
+                }
+                *single = None;
+                self.len = 0;
+                return true;
+            }
+            DeletedRows::Pages(pages) => pages,
+        };
         let fixed_row_size = self.fixed_row_size;
         let page_idx = ptr.page_index().idx();
         let bitset_idx = ptr.page_offset() / fixed_row_size;
-        if let Some(Some(set)) = self.deleted.get_mut(page_idx) {
+        if let Some(Some(set)) = pages.get_mut(page_idx) {
             let removed = set.get(bitset_idx);
             if removed {
                 self.len -= 1;
@@ -114,10 +144,15 @@ impl DeleteTable {
     }
 
     /// Yields all the row pointers marked in this table.
+    #[inline]
     pub fn iter(&self) -> impl '_ + Iterator<Item = RowPointer> {
+        let (pages, single) = match &self.deleted {
+            DeletedRows::Inline(single) => (&[][..], *single),
+            DeletedRows::Pages(pages) => (pages.as_slice(), None),
+        };
         (0..)
             .map(PageIndex)
-            .zip(self.deleted.iter())
+            .zip(pages)
             .filter_map(|(pi, set)| Some((pi, set.as_ref()?)))
             .flat_map(move |(pi, set)| {
                 set.iter_set().map(move |idx| {
@@ -126,6 +161,7 @@ impl DeleteTable {
                     RowPointer::new(false, pi, po, SquashedOffset::COMMITTED_STATE)
                 })
             })
+            .chain(single)
     }
 
     /// Returns the number of rows marked for deletion.
@@ -246,6 +282,32 @@ mod test {
 
     fn gen_two_ptr_vecs() -> impl Strategy<Value = (Size, [Vec<RowPointer>; 2])> {
         gen_size().prop_flat_map(|s| uniform(vec(gen_ptr(s), 0..100)).prop_map(move |vs| (s, vs)))
+    }
+
+    #[test]
+    fn singleton_undelete_and_promotion() {
+        let mut dt = DeleteTable::new(Size(32));
+        let high = RowPointer::new(false, PageIndex(4095), PageOffset(0), SquashedOffset::COMMITTED_STATE);
+        let low = high.with_page_index(PageIndex(0)).with_page_offset(PageOffset(64));
+
+        assert!(dt.insert(high));
+        assert!(!dt.insert(high));
+        assert_eq!(dt.heap_usage(), 0);
+        assert!(dt.remove(high));
+        assert!(dt.is_empty());
+        assert!(dt.iter().next().is_none());
+
+        assert!(dt.insert(high));
+        assert!(dt.insert(low));
+        assert_eq!(dt.len(), 2);
+        assert!(dt.iter().eq([low, high]));
+        assert!(dt.remove(high));
+        assert!(!dt.contains(high));
+        assert!(dt.iter().eq([low]));
+        assert!(dt.remove(low));
+        assert!(dt.is_empty());
+        assert!(dt.insert(low));
+        assert!(dt.iter().eq([low]));
     }
 
     proptest! {
