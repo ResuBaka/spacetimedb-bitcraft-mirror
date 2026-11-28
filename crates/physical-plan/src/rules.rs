@@ -19,9 +19,11 @@
 //! * [UniqueHashJoinRule]
 //!   Mark hash join as unique
 use anyhow::{bail, Result};
+use spacetimedb_lib::AlgebraicValue;
 use spacetimedb_primitives::{ColId, ColSet, IndexId};
-use spacetimedb_schema::schema::TableSchema;
+use spacetimedb_schema::{def::IndexAlgorithm, schema::TableSchema};
 use spacetimedb_sql_parser::ast::{BinOp, LogOp};
+use std::ops::Bound;
 
 use crate::plan::{
     index_key_expr, HashJoin, IndexProbe, IxJoin, IxScan, Label, PhysicalExpr, PhysicalPlan, ProjectListPlan,
@@ -428,6 +430,59 @@ fn equality_term(expr: &PhysicalExpr, label: Label) -> Option<(ColId, PhysicalEx
     (field.label == label).then(|| (ColId(field.field_pos as u16), value.clone()))
 }
 
+/// Each key can return at most one row. Without a histogram, avoid replacing
+/// a sequential scan with arbitrarily many nonsequential row fetches.
+const MAX_UNIQUE_WINDOW_KEYS: u64 = 262144;
+
+fn unique_u64_window(schema: &TableSchema, label: Label, exprs: &[&PhysicalExpr]) -> Option<IxScanInfo> {
+    if exprs.len() < 2 {
+        return None;
+    }
+    schema.indexes.iter().find_map(|index| {
+        let IndexAlgorithm::BTree(tree) = &index.index_algorithm else {
+            return None;
+        };
+        let col = tree.columns.as_singleton()?;
+        if !schema.is_unique(&tree.columns) {
+            return None;
+        }
+        let mut lower = None;
+        let mut upper = None;
+        for (pos, expr) in exprs.iter().enumerate() {
+            let PhysicalExpr::BinOp(op, lhs, rhs) = expr else {
+                continue;
+            };
+            let (PhysicalExpr::Field(field), PhysicalExpr::Value(AlgebraicValue::U64(key))) = (&**lhs, &**rhs) else {
+                continue;
+            };
+            if field.label != label || field.field_pos != col.idx() {
+                continue;
+            }
+            // Normalize to inclusive bounds without wrapping either endpoint.
+            match op {
+                BinOp::Gt => lower = lower.max(Some((key.checked_add(1)?, pos))),
+                BinOp::Gte => lower = lower.max(Some((*key, pos))),
+                BinOp::Lt | BinOp::Lte => {
+                    let key = if *op == BinOp::Lt { key.checked_sub(1)? } else { *key };
+                    upper = Some(upper.map_or((key, pos), |prev| Ord::min(prev, (key, pos))));
+                }
+                _ => {}
+            }
+        }
+        let (lo, lower_pos) = lower?;
+        let (hi, upper_pos) = upper?;
+        if hi.checked_sub(lo)? >= MAX_UNIQUE_WINDOW_KEYS {
+            return None;
+        }
+        let bound = |k| Bound::Included(PhysicalExpr::Value(AlgebraicValue::U64(k)));
+        Some(IxScanInfo {
+            index_id: index.index_id,
+            consumed_exprs: vec![lower_pos, upper_pos],
+            probe: IndexProbe::Range(bound(lo), bound(hi)),
+        })
+    })
+}
+
 impl RewriteRule for IxScanFromPredicates {
     type Plan = PhysicalPlan;
     type Info = IxScanInfo;
@@ -536,6 +591,14 @@ impl RewriteRule for IxScanFromPredicates {
                     probe,
                 })
             })
+        })
+        .or_else(|| {
+            // Small transaction deltas are already cheap to filter in place.
+            if delta.is_some() {
+                None
+            } else {
+                unique_u64_window(schema, *label, &exprs)
+            }
         })
     }
 

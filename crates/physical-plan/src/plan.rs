@@ -1213,17 +1213,7 @@ pub enum IndexProbe {
     Point(PhysicalExpr),
     /// Distinct literal keys of a single-column index, sorted at plan time.
     Points(Box<[AlgebraicValue]>),
-    /// NOTE(centril): We currently never construct this variant.
-    /// We do have non-ranged hash indices.
-    /// This means that when we get around to using this variant,
-    /// we must change the rewrite rules such that we do not emit
-    /// [`IxScan`] on a hash index.
-    ///
-    /// Moreover, an equality scan (the variant above)
-    /// `(a0, b0)` on an index `(a, b, c)` is actually a ranged scan.
-    /// We also currently do not emit such `IxScan`s where the number
-    /// of equalities provided are fewer than the number of columns in the index.
-    /// When we do, we must also account for hash indices in the rewrite rules.
+    /// A bounded scan of an ordered index. Hash indexes cannot seek ranges.
     Range(Bound<PhysicalExpr>, Bound<PhysicalExpr>),
 }
 
@@ -1510,10 +1500,28 @@ impl PhysicalExpr {
         params: &impl ParamResolver,
         bytes_scanned: &mut usize,
     ) -> bool {
+        if let Self::BinOp(op, lhs, rhs) = self
+            && let (Self::Field(field), Self::Value(literal)) = (&**lhs, &**rhs)
+        {
+            let value = row.project(field);
+            *bytes_scanned += value.size_of();
+            return Self::compare(*op, &value, literal);
+        }
         self.eval_with_params(row, params, bytes_scanned)
             .as_bool()
             .copied()
             .unwrap_or(false)
+    }
+
+    fn compare(op: BinOp, a: &AlgebraicValue, b: &AlgebraicValue) -> bool {
+        match op {
+            BinOp::Eq => a == b,
+            BinOp::Ne => a != b,
+            BinOp::Lt => a < b,
+            BinOp::Lte => a <= b,
+            BinOp::Gt => a > b,
+            BinOp::Gte => a >= b,
+        }
     }
 
     /// Evaluate this expression over `row` with runtime parameters.
@@ -1523,19 +1531,9 @@ impl PhysicalExpr {
         params: &impl ParamResolver,
         bytes_scanned: &mut usize,
     ) -> Cow<'a, AlgebraicValue> {
-        fn eval_bin_op(op: BinOp, a: &AlgebraicValue, b: &AlgebraicValue) -> bool {
-            match op {
-                BinOp::Eq => a == b,
-                BinOp::Ne => a != b,
-                BinOp::Lt => a < b,
-                BinOp::Lte => a <= b,
-                BinOp::Gt => a > b,
-                BinOp::Gte => a >= b,
-            }
-        }
         let into = |b| Cow::Owned(AlgebraicValue::Bool(b));
         match self {
-            Self::BinOp(op, a, b) => into(eval_bin_op(
+            Self::BinOp(op, a, b) => into(Self::compare(
                 *op,
                 &a.eval_with_params(row, params, bytes_scanned),
                 &b.eval_with_params(row, params, bytes_scanned),
@@ -2154,6 +2152,67 @@ mod tests {
             }
             plan => panic!("unexpected plan: {plan:#?}"),
         }
+    }
+
+    #[test]
+    fn narrow_unique_integer_window() {
+        use std::ops::Bound::Included;
+        let table = schema(
+            TableId(1),
+            "t",
+            &[("k", AlgebraicType::U64), ("v", AlgebraicType::U64)],
+            &[&[0], &[1]],
+            &[&[0]],
+            None,
+        );
+        let db = SchemaViewer {
+            schemas: vec![Arc::new(table.clone())],
+        };
+        let plan_for = |db: &SchemaViewer, predicate: &str| {
+            let sql = format!("select * from t where {predicate}");
+            compile_select(parse_and_type_sub(&sql, db).unwrap())
+                .optimize()
+                .unwrap()
+        };
+        let plan = plan_for(&db, "3 < k and k <= 9 and k < 9 and v != 2");
+        let PhysicalPlan::Filter(scan, _) = plan.physical_plan() else {
+            panic!("lost residual: {plan:?}")
+        };
+        let PhysicalPlan::IxScan(ix, _) = &**scan else {
+            panic!("expected index scan: {scan:?}")
+        };
+        assert_eq!(
+            ix.probe,
+            IndexProbe::Range(Included(value(4u64.into())), Included(value(8u64.into())))
+        );
+        for pred in [
+            "k < 9",
+            "k >= 0 and k <= 262144",
+            "k > 7 and k < 8",
+            "k >= 2 and k < 0",
+            "k > 18446744073709551615 and k <= 18446744073709551615",
+            "k > 3 and v < 20",
+            "v > 3 and v < 9",
+        ] {
+            assert!(
+                !plan_for(&db, pred).any(&|p| matches!(p, PhysicalPlan::IxScan(..))),
+                "{pred}"
+            );
+        }
+        let wide = plan_for(&db, "k >= 0 and k < 262144");
+        assert!(
+            matches!(wide.physical_plan(), PhysicalPlan::IxScan(ix, _) if matches!(ix.probe, IndexProbe::Range(..)))
+        );
+        let eq = plan_for(&db, "k = 4 and k >= 2 and k <= 9");
+        assert!(eq.any(&|p| matches!(p, PhysicalPlan::IxScan(ix, _) if matches!(ix.probe, IndexProbe::Point(_)))));
+        let mut hash = (*table.inner()).clone();
+        hash.indexes[0].index_algorithm = IndexAlgorithm::Hash(spacetimedb_schema::def::HashAlgorithm {
+            columns: ColList::new(ColId(0)),
+        });
+        let hash_db = SchemaViewer {
+            schemas: vec![Arc::new(Arc::new(hash).into())],
+        };
+        assert!(!plan_for(&hash_db, "k >= 0 and k < 64").any(&|p| matches!(p, PhysicalPlan::IxScan(..))));
     }
 
     /// Test single and multi-column index selections
