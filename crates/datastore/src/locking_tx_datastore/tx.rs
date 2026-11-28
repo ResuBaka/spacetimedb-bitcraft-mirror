@@ -180,6 +180,14 @@ impl TxId {
         (tx_offset, tx_metrics, reducer)
     }
 
+    /// Rows matching a typed point key in this snapshot. An absent key has zero rows;
+    /// an unavailable table or index has no count.
+    pub fn index_key_row_count(&self, table_id: TableId, index_id: IndexId, key: &AlgebraicValue) -> Option<u64> {
+        let table = self.committed_state_shared_lock.get_table(table_id)?;
+        let index = table.get_index_by_id(index_id)?;
+        Some(index.count(key).unwrap_or_default() as u64)
+    }
+
     /// The Number of Distinct Values (NDV) for a column or list of columns,
     /// if there's an index available on `cols`.
     ///

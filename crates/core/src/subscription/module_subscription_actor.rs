@@ -2341,6 +2341,80 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn chunk_join_admission_counts_the_requested_key() -> anyhow::Result<()> {
+        use spacetimedb_datastore::system_tables::{StVarName, StVarRow, ST_VAR_ID};
+
+        let db = relational_db()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let res = db.create_table_for_test_with_the_works(
+            "res",
+            &[("id", AlgebraicType::U32)],
+            &[0.into()],
+            &[0.into()],
+            StAccess::Public,
+        )?;
+        let loc = db.create_table_for_test_with_the_works(
+            "loc",
+            &[("id", AlgebraicType::U32), ("chunk", AlgebraicType::U32)],
+            &[0.into(), 1.into()],
+            &[0.into()],
+            StAccess::Public,
+        )?;
+        with_auto_commit(&db, |tx| -> anyhow::Result<()> {
+            let limit = StVarRow {
+                name: StVarName::RowLimit,
+                value: 4u64.into(),
+            };
+            db.insert(tx, ST_VAR_ID, &ProductValue::from(limit).to_bsatn_vec()?)?;
+            db.insert(tx, res, &product![0u32].to_bsatn_vec()?)?;
+            for id in 0..=1024u32 {
+                let chunk = if id == 0 { 1u32 } else { 2u32 };
+                db.insert(tx, loc, &product![id, chunk].to_bsatn_vec()?)?;
+            }
+            Ok(())
+        })?;
+
+        let client = client_id_from_u8(7);
+        let auth = AuthCtx::new(db.owner_identity(), client.identity);
+        let (sender, mut rx) = client_connection(client, &db);
+        let mut request = 0;
+        for (queries, expected_error) in [
+            (
+                [
+                    "select r.* from res r join loc l on r.id = l.id where l.chunk = 0",
+                    "select l.* from loc l join res r on l.id = r.id where l.chunk = 0",
+                ],
+                None,
+            ),
+            (
+                [
+                    "select r.* from res r join loc l on r.id = l.id where l.chunk = 1",
+                    "select l.* from loc l join res r on l.id = r.id where l.chunk = 1",
+                ],
+                None,
+            ),
+            (
+                [
+                    "select r.* from res r join loc l on r.id = l.id where l.chunk = 2",
+                    "select l.* from loc l join res r on l.id = r.id where l.chunk = 2",
+                ],
+                Some("Estimated cardinality (4096 rows) exceeds limit (4 rows)"),
+            ),
+        ] {
+            subscribe_multi(&subs, auth.clone(), &queries, sender.clone(), &mut request).await?;
+            let Some(OutboundMessage::V1(SerializableMessage::Subscription(reply))) = rx.recv().await else {
+                panic!("missing subscription reply");
+            };
+            match reply.result {
+                SubscriptionResult::SubscribeMulti(_) => assert_eq!(expected_error, None),
+                SubscriptionResult::Error(err) => assert_eq!(Some(err.message.as_ref()), expected_error),
+                other => panic!("unexpected subscription result: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
     /// Subscribe to a query as a client
     async fn subscribe_single(
         subs: &ModuleSubscriptions,
