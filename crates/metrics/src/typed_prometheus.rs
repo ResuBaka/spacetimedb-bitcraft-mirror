@@ -157,13 +157,11 @@ macro_rules! impl_prometheusvalue_itoa {
     ($($ty:ident),*) => {
         $(impl $crate::typed_prometheus::AsPrometheusLabel for $ty {
             fn as_prometheus_str(&self) -> impl AsRef<str> + '_ {
-                use std::fmt::Write;
                 // max # of chars = log10 of MAX, rounded up (std ilog10 rounds down),
                 // + 1 if signed (for the `-`)
                 const CAP: usize = ($ty::MAX.ilog10() as usize + 1) + ($ty::MIN != 0) as usize;
-                let mut buf = arrayvec::ArrayString::<CAP>::new();
-                write!(buf, "{self}").unwrap();
-                buf
+                arrayvec::ArrayString::<CAP>::from(itoa::Buffer::new().format(*self))
+                    .expect("CAP fits the decimal representation")
             }
         })*
     }
