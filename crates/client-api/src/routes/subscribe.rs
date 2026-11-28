@@ -1875,7 +1875,7 @@ struct EncodedPayloadMetrics {
 /// on a `rayon` thread. The value should be chosen s.t. the overhead of
 /// scheduling is expected to be lower than the overhead of compression itself.
 ///
-/// The resulting bytes are then split into [`Frame`]s of at most 4096 bytes
+/// The resulting bytes are then split into bounded [`Frame`]s
 /// of payload each, according to the rules laid out in [RFC6455], Section
 /// 5.4 Fragmentation.
 ///
@@ -1961,7 +1961,9 @@ fn ws_encode_frames(
         encoded_len,
         num_rows,
     };
-    let frames = fragment(data, ty, 4096);
+    // Trial: amortize per-frame send work on multi-MiB responses.
+    let frame_size = if encoded_len >= 1024 * 1024 { 32 * 1024 } else { 4096 };
+    let frames = fragment(data, ty, frame_size);
     (metrics, in_use, frames)
 }
 
