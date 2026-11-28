@@ -64,6 +64,7 @@ mod hash_index;
 mod index;
 mod key_size;
 mod same_key_entry;
+mod unique_blocks;
 pub mod unique_btree_index;
 pub mod unique_direct_fixed_cap_index;
 pub mod unique_direct_index;
@@ -170,6 +171,7 @@ table_iter! {
         UniqueBTreeU32(<UniqueBTreeIndex<u32> as Index>::Iter<'a>),
         UniqueBTreeI32(<UniqueBTreeIndex<i32> as Index>::Iter<'a>),
         UniqueBTreeU64(<UniqueBTreeIndex<u64> as Index>::Iter<'a>),
+        UniqueBlocks(unique_blocks::BlockRange<'a>),
         UniqueBTreeI64(<UniqueBTreeIndex<i64> as Index>::Iter<'a>),
         UniqueBTreeU128(<UniqueBTreeIndex<u128> as Index>::Iter<'a>),
         UniqueBTreeI128(<UniqueBTreeIndex<i128> as Index>::Iter<'a>),
@@ -286,6 +288,7 @@ table_iter! {
         UniqueBTreeU32(UniqueBTreeIndexRangeIter<'a, u32>),
         UniqueBTreeI32(UniqueBTreeIndexRangeIter<'a, i32>),
         UniqueBTreeU64(UniqueBTreeIndexRangeIter<'a, u64>),
+        UniqueBlocks(unique_blocks::BlockRange<'a>),
         UniqueBTreeI64(UniqueBTreeIndexRangeIter<'a, i64>),
         UniqueBTreeU128(UniqueBTreeIndexRangeIter<'a, u128>),
         UniqueBTreeI128(UniqueBTreeIndexRangeIter<'a, i128>),
@@ -497,9 +500,10 @@ impl<'a> TypedIndexKey<'a> {
             (U32(v), BTreeU32(_) | HashU32(_) | UniqueBTreeU32(_) | UniqueHashU32(_) | UniqueDirectU32(_)) => {
                 Self::U32(*v)
             }
-            (U64(v), BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueHashU64(_) | UniqueDirectU64(_)) => {
-                Self::U64(*v)
-            }
+            (
+                U64(v),
+                BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueBlocks(_) | UniqueHashU64(_) | UniqueDirectU64(_),
+            ) => Self::U64(*v),
             (U128(v), BTreeU128(_) | HashU128(_) | UniqueBTreeU128(_) | UniqueHashU128(_)) => Self::U128(v.0),
             (U256(v), BTreeU256(_) | HashU256(_) | UniqueBTreeU256(_) | UniqueHashU256(_)) => Self::U256(**v),
 
@@ -571,7 +575,7 @@ impl<'a> TypedIndexKey<'a> {
             BTreeU32(_) | HashU32(_) | UniqueBTreeU32(_) | UniqueHashU32(_) | UniqueDirectU32(_) => {
                 from_reader(reader).map(Self::U32)
             }
-            BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueHashU64(_) | UniqueDirectU64(_) => {
+            BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueBlocks(_) | UniqueHashU64(_) | UniqueDirectU64(_) => {
                 from_reader(reader).map(Self::U64)
             }
             BTreeU128(_) | HashU128(_) | UniqueBTreeU128(_) | UniqueHashU128(_) => from_reader(reader).map(Self::U128),
@@ -674,7 +678,7 @@ impl<'a> TypedIndexKey<'a> {
             BTreeU32(_) | HashU32(_) | UniqueBTreeU32(_) | UniqueHashU32(_) | UniqueDirectU32(_) => {
                 Self::U32(proj(cols, row_ref))
             }
-            BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueHashU64(_) | UniqueDirectU64(_) => {
+            BTreeU64(_) | HashU64(_) | UniqueBTreeU64(_) | UniqueBlocks(_) | UniqueHashU64(_) | UniqueDirectU64(_) => {
                 Self::U64(proj(cols, row_ref))
             }
             BTreeU128(_) | HashU128(_) | UniqueBTreeU128(_) | UniqueHashU128(_) => Self::U128(proj(cols, row_ref)),
@@ -882,6 +886,7 @@ enum TypedIndex {
     UniqueBTreeU32(UniqueBTreeIndex<u32>),
     UniqueBTreeI32(UniqueBTreeIndex<i32>),
     UniqueBTreeU64(UniqueBTreeIndex<u64>),
+    UniqueBlocks(unique_blocks::UniqueBlocks),
     UniqueBTreeI64(UniqueBTreeIndex<i64>),
     UniqueBTreeU128(UniqueBTreeIndex<u128>),
     UniqueBTreeI128(UniqueBTreeIndex<i128>),
@@ -994,6 +999,7 @@ macro_rules! same_for_all_types {
             Self::UniqueBTreeU32($this) => $body,
             Self::UniqueBTreeI32($this) => $body,
             Self::UniqueBTreeU64($this) => $body,
+            Self::UniqueBlocks($this) => $body,
             Self::UniqueBTreeI64($this) => $body,
             Self::UniqueBTreeU128($this) => $body,
             Self::UniqueBTreeI128($this) => $body,
@@ -1071,6 +1077,7 @@ macro_rules! define_uniqueness_conversions {
         /// Non-unique and direct indices are returned as-is.
         fn into_non_unique(self) -> Self {
             match self {
+                Self::UniqueBlocks(idx) => Self::BTreeU64(idx.into_non_unique()),
                 $(Self::$bt_uni(um) => Self::$bt_non(um.into_non_unique()),)*
                 $(Self::$h_uni(uh) => Self::$h_non(uh.into_non_unique()),)*
                 other => other,
@@ -1318,6 +1325,10 @@ impl TypedIndex {
     /// Clones the structure of this index but not the indexed elements,
     /// so the returned index is empty.
     fn clone_structure(&self) -> Self {
+        // Storage selected for a large committed index need not suit a small tx table.
+        if matches!(self, Self::UniqueBlocks(_)) {
+            return Self::UniqueBTreeU64(<_>::default());
+        }
         same_for_all_types!(self, this => this.clone_structure().into())
     }
 
@@ -1342,6 +1353,7 @@ impl TypedIndex {
             | UniqueBTreeU32(_)
             | UniqueBTreeI32(_)
             | UniqueBTreeU64(_)
+            | UniqueBlocks(_)
             | UniqueBTreeI64(_)
             | UniqueBTreeU128(_)
             | UniqueBTreeI128(_)
@@ -1484,6 +1496,7 @@ impl TypedIndex {
             (UniqueBTreeU32(i), U32(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeI32(i), I32(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeU64(i), U64(k)) => (i.insert(k, ptr), None),
+            (UniqueBlocks(i), U64(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeI64(i), I64(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeU128(i), U128(k)) => (i.insert(k, ptr), None),
             (UniqueBTreeI128(i), I128(k)) => (i.insert(k, ptr), None),
@@ -1603,6 +1616,7 @@ impl TypedIndex {
             (UniqueBTreeU32(i), U32(k)) => i.delete(k, ptr),
             (UniqueBTreeI32(i), I32(k)) => i.delete(k, ptr),
             (UniqueBTreeU64(i), U64(k)) => i.delete(k, ptr),
+            (UniqueBlocks(i), U64(k)) => i.delete(k, ptr),
             (UniqueBTreeI64(i), I64(k)) => i.delete(k, ptr),
             (UniqueBTreeU128(i), U128(k)) => i.delete(k, ptr),
             (UniqueBTreeI128(i), I128(k)) => i.delete(k, ptr),
@@ -1709,6 +1723,7 @@ impl TypedIndex {
             (UniqueBTreeU32(this), U32(key)) => this.seek_point(key).into(),
             (UniqueBTreeI32(this), I32(key)) => this.seek_point(key).into(),
             (UniqueBTreeU64(this), U64(key)) => this.seek_point(key).into(),
+            (UniqueBlocks(this), U64(key)) => this.seek_point(key).into(),
             (UniqueBTreeI64(this), I64(key)) => this.seek_point(key).into(),
             (UniqueBTreeU128(this), U128(key)) => this.seek_point(key).into(),
             (UniqueBTreeI128(this), I128(key)) => this.seek_point(key).into(),
@@ -1833,6 +1848,7 @@ impl TypedIndex {
             Self::UniqueBTreeU32(this) => this.seek_range(&map(range, TypedIndexKey::as_u32)).into(),
             Self::UniqueBTreeI32(this) => this.seek_range(&map(range, TypedIndexKey::as_i32)).into(),
             Self::UniqueBTreeU64(this) => this.seek_range(&map(range, TypedIndexKey::as_u64)).into(),
+            Self::UniqueBlocks(this) => this.seek_range(&map(range, TypedIndexKey::as_u64)).into(),
             Self::UniqueBTreeI64(this) => this.seek_range(&map(range, TypedIndexKey::as_i64)).into(),
             Self::UniqueBTreeU128(this) => this.seek_range(&map(range, TypedIndexKey::as_u128)).into(),
             Self::UniqueBTreeI128(this) => this.seek_range(&map(range, TypedIndexKey::as_i128)).into(),
@@ -2050,6 +2066,16 @@ impl MemoryUsage for TableIndex {
 static_assert_size!(TableIndex, 96);
 
 impl TableIndex {
+    /// Opt an empty unique u64 B-tree into ordered block storage. Never replaces populated indexes.
+    pub fn use_blocks_if_empty(&mut self) -> bool {
+        if matches!(&self.idx, TypedIndex::UniqueBTreeU64(idx) if idx.is_empty()) {
+            self.idx = TypedIndex::UniqueBlocks(<_>::default());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns a new possibly unique index, with `index_id` for a choice of indexing algorithm.
     pub fn new(
         row_type: &ProductType,
@@ -2712,6 +2738,16 @@ impl TableIndex {
             (UniqueBTreeU32(idx), UniqueBTreeU32(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeI32(idx), UniqueBTreeI32(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeU64(idx), UniqueBTreeU64(other)) => idx.can_merge(other, ignore),
+            (UniqueBlocks(idx), UniqueBlocks(other)) => idx.can_merge(other, ignore),
+            (UniqueBlocks(idx), UniqueBTreeU64(other)) => idx.check_keys(other.keys().copied(), ignore),
+            (UniqueBTreeU64(idx), UniqueBlocks(other)) => {
+                for (key, _) in other.entries() {
+                    if let Some(ptr) = idx.seek_point(&key).next().filter(|p| !ignore(p)) {
+                        return Err(ptr);
+                    }
+                }
+                Ok(())
+            }
             (UniqueBTreeI64(idx), UniqueBTreeI64(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeU128(idx), UniqueBTreeU128(other)) => idx.can_merge(other, ignore),
             (UniqueBTreeI128(idx), UniqueBTreeI128(other)) => idx.can_merge(other, ignore),
