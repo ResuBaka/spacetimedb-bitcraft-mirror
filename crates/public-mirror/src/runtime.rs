@@ -293,7 +293,7 @@ pub async fn run_public_mirror_loop(
     );
 
     let stdb = module_host.relational_db().clone();
-    let table_ids = resolve_table_ids(&stdb, &tables)?;
+    let table_ids = Arc::new(resolve_table_ids(&stdb, &tables)?);
     // Reconnect cold-reset flushes STATE tables only: event tables never
     // hold committed rows (wire-only) and no upstream seed could rebuild
     // them anyway.
@@ -341,7 +341,7 @@ pub async fn run_public_mirror_loop(
         // Built per session so the closure captures this session's generation.
         let on_update = {
             let module_host = module_host.clone();
-            let table_ids = table_ids.clone();
+            let table_ids = Arc::clone(&table_ids);
             let database = config.database.clone();
             let observers = observers.clone();
             Arc::new(
@@ -349,7 +349,7 @@ pub async fn run_public_mirror_loop(
                       progress: Option<crate::status::SeedApplyProgress>|
                       -> BoxFuture<'static, Result<(), anyhow::Error>> {
                     let module_host = module_host.clone();
-                    let table_ids = table_ids.clone();
+                    let table_ids = Arc::clone(&table_ids);
                     let database = database.clone();
                     let observers = observers.clone();
                     async move {
