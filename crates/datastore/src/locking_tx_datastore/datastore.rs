@@ -736,6 +736,8 @@ pub trait MetricsRecorder {
     fn record(&self, metrics: &ExecutionMetrics);
 }
 
+mod report_metrics;
+
 impl TxMetrics {
     /// Compute transaction metrics that we can report once the tx lock is released.
     pub(super) fn new(
@@ -785,121 +787,20 @@ impl TxMetrics {
         reducer: Option<&ReducerName>,
         get_exec_counter: impl FnOnce(WorkloadType) -> &'a R,
     ) {
-        let workload = &self.workload;
-        let db = &self.database_identity;
-
-        let cpu_time = self.elapsed_time - self.lock_wait_time;
-
-        let elapsed_time = self.elapsed_time.as_secs_f64();
-        let cpu_time = cpu_time.as_secs_f64();
-
         let reducer = reducer.map(|r| &**r).unwrap_or_default();
-
-        // Increment tx counter
-        DB_METRICS
-            .rdb_num_txns
-            .with_label_values(workload, db, reducer, &self.committed)
-            .inc();
-        // Record tx cpu time
-        DB_METRICS
-            .rdb_txn_cpu_time_sec
-            .with_label_values(workload, db, reducer)
-            .observe(cpu_time);
-        // Record tx elapsed time
-        DB_METRICS
-            .rdb_txn_elapsed_time_sec
-            .with_label_values(workload, db, reducer)
-            .observe(elapsed_time);
-
+        report_metrics::record_transaction(self, reducer);
         get_exec_counter(self.workload).record(&self.exec_metrics);
 
         if let Some(tx_data) = tx_data {
             for (table_id, table_entry) in tx_data.iter_table_entries() {
-                let table_name = &table_entry.table_name;
-
-                if let Some(stats) = self.table_stats.get(&table_id).unwrap() {
-                    // Update table rows and table size gauges.
-                    DB_METRICS
-                        .rdb_num_table_rows
-                        .with_label_values(db, &table_id.0, table_name)
-                        .set(stats.row_count as i64);
-                    DB_METRICS
-                        .rdb_table_size
-                        .with_label_values(db, &table_id.0, table_name)
-                        .set(stats.bytes_occupied_overestimate as i64);
-
-                    // Record inserts.
-                    let num_inserts = table_entry.inserts.len() as u64;
-                    let num_indices = stats.num_indices as u64;
-                    // Increment rows inserted counter.
-                    DB_METRICS
-                        .rdb_num_rows_inserted
-                        .with_label_values(workload, db, reducer, &table_id.0, table_name)
-                        .inc_by(num_inserts);
-                    // We don't have sparse indexes, so we can just multiply by the number of indexes.
-                    if stats.num_indices > 0 {
-                        // Increment index rows inserted counter
-                        DB_METRICS
-                            .rdb_num_index_entries_inserted
-                            .with_label_values(workload, db, reducer, &table_id.0, table_name)
-                            .inc_by(num_inserts * num_indices);
-                    }
-
-                    // Record deletes.
-                    let num_deletes = table_entry.deletes.len() as u64;
-                    let num_indices = stats.num_indices as u64;
-
-                    // Increment rows deleted counter.
-                    DB_METRICS
-                        .rdb_num_rows_deleted
-                        .with_label_values(workload, db, reducer, &table_id.0, table_name)
-                        .inc_by(num_deletes);
-
-                    // We don't have sparse indexes, so we can just multiply by the number of indexes.
-                    if num_indices > 0 {
-                        // Increment index rows deleted counter.
-                        DB_METRICS
-                            .rdb_num_index_entries_deleted
-                            .with_label_values(workload, db, reducer, &table_id.0, table_name)
-                            .inc_by(num_deletes * num_indices);
-                    }
-                } else {
-                    // Table was dropped, remove the metrics.
-                    let _ = DB_METRICS
-                        .rdb_num_table_rows
-                        .remove_label_values(db, &table_id.0, table_name);
-                    let _ = DB_METRICS
-                        .rdb_table_size
-                        .remove_label_values(db, &table_id.0, table_name);
-                    let _ = DB_METRICS.rdb_num_rows_inserted.remove_label_values(
-                        workload,
-                        db,
-                        reducer,
-                        &table_id.0,
-                        table_name,
-                    );
-                    let _ = DB_METRICS.rdb_num_index_entries_inserted.remove_label_values(
-                        workload,
-                        db,
-                        reducer,
-                        &table_id.0,
-                        table_name,
-                    );
-                    let _ = DB_METRICS.rdb_num_rows_deleted.remove_label_values(
-                        workload,
-                        db,
-                        reducer,
-                        &table_id.0,
-                        table_name,
-                    );
-                    let _ = DB_METRICS.rdb_num_index_entries_deleted.remove_label_values(
-                        workload,
-                        db,
-                        reducer,
-                        &table_id.0,
-                        table_name,
-                    );
-                }
+                report_metrics::record_table(
+                    &self.database_identity,
+                    &self.workload,
+                    reducer,
+                    table_id,
+                    table_entry,
+                    self.table_stats[&table_id].as_ref(),
+                );
             }
         }
     }

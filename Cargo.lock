@@ -8454,6 +8454,7 @@ version = "2.7.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "criterion",
  "derive_more 0.99.20",
  "enum-as-inner",
  "enum-map",
