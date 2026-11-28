@@ -3505,19 +3505,20 @@ mod tests {
         let mut tx = begin_mut_tx(&db);
         db.insert(&mut tx, t_id, &bsatn::to_vec(&product![1_u8])?)?;
 
-        assert!(matches!(
-            subs.commit_and_broadcast_event(None, module_event(), tx),
-            Ok(Ok(_))
-        ));
+        // The commit result still publishes its offset when there was nothing to enqueue.
+        let Ok(unmatched) = subs.commit_and_broadcast_event(None, module_event(), tx)? else {
+            panic!("unexpected write conflict");
+        };
+        let unmatched_offset = unmatched.tx_offset.await?;
 
         // Insert a row that does match the query
         let mut tx = begin_mut_tx(&db);
         db.insert(&mut tx, t_id, &bsatn::to_vec(&product![0_u8])?)?;
 
-        assert!(matches!(
-            subs.commit_and_broadcast_event(None, module_event(), tx),
-            Ok(Ok(_))
-        ));
+        let Ok(matched) = subs.commit_and_broadcast_event(None, module_event(), tx)? else {
+            panic!("unexpected write conflict");
+        };
+        assert_eq!(matched.tx_offset.await?, unmatched_offset + 1);
 
         let schema = ProductType::from([AlgebraicType::U8]);
 

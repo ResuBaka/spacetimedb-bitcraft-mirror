@@ -1395,7 +1395,7 @@ impl SubscriptionManager {
         // then return ASAP in order to unlock the datastore and start running the next transaction.
         // See comment on the `send_worker_tx` field in [`SubscriptionManager`] for more motivation.
         self.send_worker_queue
-            .send(SendWorkerMessage::Broadcast { tx_offset, queries })
+            .broadcast(tx_offset, queries)
             .expect("send worker has panicked, or otherwise dropped its recv queue!");
 
         //drop(span);
@@ -1784,6 +1784,20 @@ pub struct BroadcastQueue(SenderWithGauge<SendWorkerMessage>);
 pub struct BroadcastError(#[from] mpsc::error::SendError<SendWorkerMessage>);
 
 impl BroadcastQueue {
+    fn broadcast(&self, tx_offset: TransactionOffset, queries: ComputedQueries) -> Result<(), BroadcastError> {
+        // Even without matching rows, a caller needs its reducer response and
+        // either protocol may have subscription errors to deliver.
+        if queries.caller.is_none()
+            && queries.updates.is_empty()
+            && queries.v2_updates.is_empty()
+            && queries.errs.is_empty()
+            && queries.v2_errs.is_empty()
+        {
+            return Ok(());
+        }
+        self.send(SendWorkerMessage::Broadcast { tx_offset, queries })
+    }
+
     fn send(&self, message: SendWorkerMessage) -> Result<(), BroadcastError> {
         self.0.send(message)?;
         Ok(())
@@ -2165,8 +2179,13 @@ impl SendWorker {
             Some(caller) => (None, Some(caller)),
             None => (None, None),
         };
-        self.send_v1_computed_queries(tx_offset, updates, errs, event.clone(), v1_caller, module_def_version);
-        self.send_v2_computed_queries(tx_offset, v2_updates, v2_errs, event, v2_caller);
+        // A reducer caller still needs a response even if no subscriptions matched.
+        if v1_caller.is_some() || !updates.is_empty() || !errs.is_empty() {
+            self.send_v1_computed_queries(tx_offset, updates, errs, event.clone(), v1_caller, module_def_version);
+        }
+        if v2_caller.is_some() || !v2_updates.is_empty() || !v2_errs.is_empty() {
+            self.send_v2_computed_queries(tx_offset, v2_updates, v2_errs, event, v2_caller);
+        }
     }
 }
 
@@ -3162,25 +3181,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_caller_transaction_update_without_subscription() -> ResultTest<()> {
-        // test if a transaction update is sent to the reducer caller even if
-        // the caller haven't subscribed to any updates
-        let db = TestDB::durable()?;
-
-        let id0 = Identity::ZERO;
-        let client0 = ClientActorId::for_test(id0);
-        let config = ClientConfig::for_test();
-        let (client0, mut rx) = ClientConnectionSender::dummy_with_channel(client0, config, (*db).clone());
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _rt = runtime.enter();
-        let subscriptions = SubscriptionManager::for_test_without_metrics();
-
-        let event = Arc::new(ModuleEvent {
+    fn reducer_event(connection_id: Option<ConnectionId>) -> Arc<ModuleEvent> {
+        Arc::new(ModuleEvent {
             timestamp: Timestamp::now(),
-            caller_identity: id0,
-            caller_connection_id: Some(client0.id.connection_id),
+            caller_identity: Identity::ZERO,
+            caller_connection_id: connection_id,
             function_call: ModuleFunctionCall {
                 reducer: Some(ReducerName::for_test("DummyReducer")),
                 reducer_id: u32::MAX.into(),
@@ -3190,9 +3195,94 @@ mod tests {
             reducer_return_value: None,
             execution_budget_used: FunctionBudget::ZERO,
             host_execution_duration: Duration::default(),
-            request_id: None,
+            request_id: Some(7),
             timer: None,
+        })
+    }
+
+    #[test]
+    fn queue_only_nonempty_broadcasts_in_order() {
+        use super::{
+            from_tx_offset, BroadcastQueue, ClientUpdate, ComputedQueries, SendWorkerMessage, SenderWithGauge,
+            V2ClientUpdate,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let queue = BroadcastQueue(SenderWithGauge::new(tx, None));
+        let empty = || ComputedQueries {
+            updates: vec![],
+            v2_updates: vec![],
+            errs: vec![],
+            v2_errs: vec![],
+            event: reducer_event(None),
+            caller: None,
+            module_def_version: RawModuleDefVersion::V10,
+        };
+
+        let mut v1 = empty();
+        v1.errs.push((id(1), "v1 error".into()));
+        queue.broadcast(from_tx_offset(1), v1).unwrap();
+        queue.broadcast(from_tx_offset(2), empty()).unwrap();
+        let mut v2 = empty();
+        v2.v2_errs.push(((id(2), ws_v2::QuerySetId::new(1)), "v2 error".into()));
+        let (tx, offset) = oneshot::channel();
+        queue.broadcast(offset, v2).unwrap();
+        tx.send(3).unwrap();
+        let mut v1 = empty();
+        v1.updates.push(ClientUpdate {
+            id: id(1),
+            table_id: TableId::from(1u32),
+            table_name: TableName::for_test("t"),
+            update: ws_v1::FormatSwitch::Json(ws_v1::SingleQueryUpdate {
+                num_rows: 1,
+                update: ws_v1::QueryUpdate {
+                    inserts: vec!["[1]".into()],
+                    deletes: vec![],
+                },
+            }),
         });
+        queue.broadcast(from_tx_offset(4), v1).unwrap();
+        let mut v2 = empty();
+        v2.v2_updates.push(V2ClientUpdate {
+            id: id(2),
+            query_set_id: ws_v2::QuerySetId::new(1),
+            table_name: TableName::for_test("t"),
+            rows: ws_v2::TableUpdateRows::EventTable(ws_v2::EventTableRows {
+                events: Default::default(),
+            }),
+        });
+        queue.broadcast(from_tx_offset(5), v2).unwrap();
+        for expected in [1, 3, 4, 5] {
+            let SendWorkerMessage::Broadcast { mut tx_offset, .. } = rx.try_recv().unwrap() else {
+                panic!("expected broadcast");
+            };
+            assert_eq!(tx_offset.try_recv().unwrap(), expected);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn test_caller_transaction_update_without_subscription() -> ResultTest<()> {
+        for version in [super::WsVersion::V1, super::WsVersion::V2] {
+            check_caller_transaction_update(version)?;
+        }
+        Ok(())
+    }
+
+    fn check_caller_transaction_update(version: super::WsVersion) -> ResultTest<()> {
+        let db = TestDB::durable()?;
+        let client0 = ClientActorId::for_test(Identity::ZERO);
+        let config = ClientConfig {
+            version,
+            ..ClientConfig::for_test()
+        };
+        let (client0, mut rx) = ClientConnectionSender::dummy_with_channel(client0, config, (*db).clone());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _rt = runtime.enter();
+        let subscriptions = SubscriptionManager::for_test_without_metrics();
+        let event = reducer_event(Some(client0.id.connection_id));
 
         // This block ensures that the transaction is released before waiting
         // for a message to appear on `rx`.
@@ -3217,11 +3307,23 @@ mod tests {
         }
 
         runtime.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(20), async move {
-                rx.recv().await.expect("Expected at least one message");
-            })
-            .await
-            .expect("Timed out waiting for a message to the client");
+            let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timed out waiting for a message to the client")
+                .expect("Expected at least one message");
+            assert!(matches!(
+                (version, message),
+                (
+                    super::WsVersion::V1,
+                    super::OutboundMessage::V1(super::SerializableMessage::TxUpdate(_))
+                ) | (
+                    super::WsVersion::V2,
+                    super::OutboundMessage::V2(ws_v2::ServerMessage::ReducerResult(ws_v2::ReducerResult {
+                        request_id: 7,
+                        ..
+                    }))
+                )
+            ));
         });
 
         Ok(())
