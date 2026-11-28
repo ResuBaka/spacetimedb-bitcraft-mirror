@@ -2784,6 +2784,44 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn indexed_or_initial_and_delta() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let client_id = client_id_from_u8(1);
+        let (sender, mut rx) = client_connection(client_id, &db);
+        let auth = AuthCtx::new(db.owner_identity(), client_id.identity);
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let columns = [("k", AlgebraicType::U8), ("v", AlgebraicType::U8)];
+        let id = db.create_table_for_test("t", &columns, &[0.into()])?;
+        let a = product![1_u8, 1_u8];
+        let b = product![1_u8, 2_u8];
+        let c = product![2_u8, 1_u8];
+        commit_tx(&db, &subs, [], [(id, a.clone()), (id, b), (id, c.clone())])?;
+        let sql = "select * from t where (k = 2 or k = 1 or k = 2 or k = 99) and v > 0";
+        let metrics = subscribe_multi(&subs, auth, &[sql], sender, &mut 0).await?;
+        assert_eq!(metrics.index_seeks, 3);
+        // Both rows at the non-unique key 1, and just one copy of the row at key 2.
+        assert_eq!(metrics.bytes_sent_to_clients, 6);
+        assert!(matches!(
+            rx.recv().await,
+            Some(OutboundMessage::V1(SerializableMessage::Subscription(_)))
+        ));
+        let replacement = product![2_u8, 3_u8];
+        commit_tx(
+            &db,
+            &subs,
+            [(id, a.clone()), (id, c.clone())],
+            [
+                (id, replacement.clone()),
+                (id, product![1_u8, 0_u8]),
+                (id, product![3_u8, 1_u8]),
+            ],
+        )?;
+        let schema = ProductType::from([AlgebraicType::U8, AlgebraicType::U8]);
+        assert_tx_update_for_table(rx.recv(), id, &schema, [replacement], [a, c]).await;
+        Ok(())
+    }
+
     fn check_subscription_err(sql: &str, result: Option<OutboundMessage>) {
         if let Some(OutboundMessage::V1(SerializableMessage::Subscription(SubscriptionMessage {
             result: SubscriptionResult::Error(SubscriptionError { message, .. }),

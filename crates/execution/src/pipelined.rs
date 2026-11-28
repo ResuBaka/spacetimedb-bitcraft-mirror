@@ -501,8 +501,8 @@ impl IndexSource {
 }
 
 #[derive(Debug)]
-enum EvaluatedIndexProbe {
-    Point(AlgebraicValue),
+enum EvaluatedIndexProbe<'a> {
+    Point(&'a AlgebraicValue),
     Range(Bound<AlgebraicValue>, Bound<AlgebraicValue>),
 }
 
@@ -557,15 +557,6 @@ fn eval_static_bound(bound: &Bound<PhysicalExpr>, params: &impl ParamResolver) -
     }
 }
 
-fn eval_index_probe(probe: &IndexProbe, params: &impl ParamResolver) -> EvaluatedIndexProbe {
-    match probe {
-        IndexProbe::Point(point) => EvaluatedIndexProbe::Point(eval_static_probe(point, params)),
-        IndexProbe::Range(lower, upper) => {
-            EvaluatedIndexProbe::Range(eval_static_bound(lower, params), eval_static_bound(upper, params))
-        }
-    }
-}
-
 fn eval_probe(
     expr: &PhysicalExpr,
     row: &impl ProjectField,
@@ -580,7 +571,7 @@ fn for_each_index_scan_row<'a, Tx: Datastore + DeltaStore>(
     source: IndexSource,
     table_id: TableId,
     index_id: IndexId,
-    probe: &EvaluatedIndexProbe,
+    probe: &EvaluatedIndexProbe<'_>,
     limit: Option<u64>,
     f: &mut dyn FnMut(Tuple<'a>) -> Result<()>,
 ) -> Result<usize> {
@@ -624,8 +615,10 @@ fn for_each_index_scan_row<'a, Tx: Datastore + DeltaStore>(
             }
         }
         (IndexSource::Delta(delta), EvaluatedIndexProbe::Point(point)) => {
-            // Delta index scans did not apply IxScan::limit before this refactor.
-            for row in tx.index_scan_point_for_delta(table_id, index_id, delta, point) {
+            for row in tx
+                .index_scan_point_for_delta(table_id, index_id, delta, point)
+                .take(limit.map_or(usize::MAX, |n| n as usize))
+            {
                 emit(Tuple::Row(row))?;
             }
         }
@@ -696,10 +689,37 @@ impl PipelinedIxScan {
         metrics: &mut ExecutionMetrics,
         f: &mut dyn FnMut(Tuple<'a>) -> Result<()>,
     ) -> Result<()> {
-        let probe = eval_index_probe(&self.probe, params);
-        let n = for_each_index_scan_row(tx, self.source, self.table_id, self.index_id, &probe, self.limit, f)?;
-        metrics.index_seeks += 1;
-        metrics.rows_scanned += n;
+        let mut seek = |probe: EvaluatedIndexProbe<'_>, limit| -> Result<usize> {
+            let n = for_each_index_scan_row(tx, self.source, self.table_id, self.index_id, &probe, limit, f)?;
+            metrics.index_seeks += 1;
+            metrics.rows_scanned += n;
+            Ok(n)
+        };
+        match &self.probe {
+            IndexProbe::Point(expr) => {
+                // Existing single-point delta scans are unbounded.
+                let limit = match self.source {
+                    IndexSource::Base => self.limit,
+                    IndexSource::Delta(_) => None,
+                };
+                seek(EvaluatedIndexProbe::Point(&eval_static_probe(expr, params)), limit)?;
+            }
+            IndexProbe::Points(keys) => {
+                let mut remaining = self.limit;
+                for key in keys {
+                    if remaining == Some(0) {
+                        break;
+                    }
+                    let n = seek(EvaluatedIndexProbe::Point(key), remaining)?;
+                    remaining = remaining.map(|limit| limit - n as u64);
+                }
+            }
+            IndexProbe::Range(lower, upper) => {
+                let probe =
+                    EvaluatedIndexProbe::Range(eval_static_bound(lower, params), eval_static_bound(upper, params));
+                seek(probe, self.limit)?;
+            }
+        }
         Ok(())
     }
 }

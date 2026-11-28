@@ -402,7 +402,7 @@ pub(crate) struct IxScanFromPredicates;
 pub(crate) struct IxScanInfo {
     index_id: IndexId,
     consumed_exprs: Vec<usize>,
-    probe: PhysicalExpr,
+    probe: IndexProbe,
 }
 
 fn top_level_filter_exprs(expr: &PhysicalExpr) -> Vec<&PhysicalExpr> {
@@ -480,7 +480,7 @@ impl RewriteRule for IxScanFromPredicates {
             let candidate = IxScanInfo {
                 index_id: index.index_id,
                 consumed_exprs,
-                probe: index_key_expr(key_parts),
+                probe: IndexProbe::Point(index_key_expr(key_parts)),
             };
 
             if best
@@ -491,7 +491,45 @@ impl RewriteRule for IxScanFromPredicates {
             }
         }
 
-        best
+        // Prefer an exact key (including a composite key) over a set of seeks.
+        best.or_else(|| {
+            exprs.iter().enumerate().find_map(|(pos, expr)| {
+                let PhysicalExpr::LogOp(LogOp::Or, branches) = expr else {
+                    return None;
+                };
+                let mut terms = branches.iter().map(|branch| equality_term(branch, *label));
+                let (col, PhysicalExpr::Value(first)) = terms.next()?? else {
+                    return None;
+                };
+                let index = schema
+                    .indexes
+                    .iter()
+                    .find(|index| index.index_algorithm.columns().as_singleton() == Some(col))?;
+                let mut keys = Vec::with_capacity(branches.len());
+                keys.push(first);
+                for term in terms {
+                    let (other_col, PhysicalExpr::Value(key)) = term? else {
+                        return None;
+                    };
+                    if other_col != col {
+                        return None;
+                    }
+                    keys.push(key);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                let probe = if keys.len() == 1 {
+                    IndexProbe::Point(PhysicalExpr::Value(keys.pop().unwrap()))
+                } else {
+                    IndexProbe::Points(keys.into_boxed_slice())
+                };
+                Some(IxScanInfo {
+                    index_id: index.index_id,
+                    consumed_exprs: vec![pos],
+                    probe,
+                })
+            })
+        })
     }
 
     fn rewrite(plan: PhysicalPlan, info: Self::Info) -> Result<PhysicalPlan> {
@@ -508,7 +546,7 @@ impl RewriteRule for IxScanFromPredicates {
                 limit,
                 delta,
                 index_id: info.index_id,
-                probe: IndexProbe::Point(info.probe),
+                probe: info.probe,
             },
             label,
         );
