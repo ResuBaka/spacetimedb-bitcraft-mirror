@@ -178,6 +178,14 @@ fn compile_module(module: &str) -> (String, HostType) {
     })
 }
 
+fn module_path_flag(host_type: HostType) -> &'static str {
+    match host_type {
+        HostType::Wasm => "--bin-path",
+        HostType::Js => "--js-path",
+        HostType::Mirror => unreachable!("a bootstrapped mirror has no compiled module file"),
+    }
+}
+
 // Note: this function does not memoize because we want each test to publish the same
 // module as a separate clean database instance for isolation purposes.
 fn publish_module(paths: &SpacetimePaths, server_url: &str, wasm_file: &str, host_type: HostType) -> String {
@@ -189,10 +197,7 @@ fn publish_module(paths: &SpacetimePaths, server_url: &str, wasm_file: &str, hos
             "--anonymous",
             "--server",
             server_url,
-            match host_type {
-                HostType::Wasm => "--bin-path",
-                HostType::Js => "--js-path",
-            },
+            module_path_flag(host_type),
             wasm_file,
             &name,
         ],
@@ -266,10 +271,7 @@ fn generate_bindings(
             "--yes",
             "--lang",
             language,
-            match host_type {
-                HostType::Wasm => "--bin-path",
-                HostType::Js => "--js-path",
-            },
+            module_path_flag(host_type),
             wasm_file,
         ];
 
