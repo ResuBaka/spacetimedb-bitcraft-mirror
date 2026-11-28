@@ -226,6 +226,40 @@ impl From<ProjectPlan> for PipelinedProject {
 }
 
 impl PipelinedProject {
+    /// Match complementary projections of the same literal point scan and unique
+    /// lookup. Compare the executable inputs, not the SQL or its alias names.
+    pub fn shared_point_join(&self, other: &Self) -> Option<SharedPointJoin<'_>> {
+        fn inputs(plan: &PipelinedProject) -> Option<(&PipelinedIxJoin, &PipelinedIxScan, usize)> {
+            let PipelinedProject::None(PipelinedExecutor::IxJoin(join)) = plan else {
+                return None;
+            };
+            let PipelinedExecutor::IxScan(scan) = join.lhs.as_ref() else {
+                return None;
+            };
+            let PhysicalExpr::Field(field) = &join.probe else {
+                return None;
+            };
+            (join.unique
+                && matches!(join.source, IndexSource::Base)
+                && matches!(scan.source, IndexSource::Base)
+                && scan.limit.is_none()
+                && matches!(scan.probe, IndexProbe::Point(PhysicalExpr::Value(_))))
+            .then_some((join, scan, field.field_pos))
+        }
+        let (a, left, field) = inputs(self)?;
+        let (b, right, other_field) = inputs(other)?;
+        (matches!(
+            (a.semijoin, b.semijoin),
+            (Semi::Lhs, Semi::Rhs) | (Semi::Rhs, Semi::Lhs)
+        ) && a.rhs_table == b.rhs_table
+            && a.rhs_index == b.rhs_index
+            && field == other_field
+            && left.table_id == right.table_id
+            && left.index_id == right.index_id
+            && left.probe == right.probe)
+            .then_some(SharedPointJoin(a))
+    }
+
     /// Walks and visits each executor in the tree
     pub fn visit(&self, f: &mut impl FnMut(&PipelinedExecutor)) {
         match self {
@@ -846,6 +880,42 @@ impl PipelinedIxJoin {
         metrics.index_seeks += index_seeks;
         metrics.rows_scanned += n;
         metrics.bytes_scanned += bytes_scanned;
+        Ok(())
+    }
+}
+
+/// A matched pair of base-table projections; emit their rows in request order.
+pub struct SharedPointJoin<'a>(&'a PipelinedIxJoin);
+
+impl SharedPointJoin<'_> {
+    pub fn execute<'a>(
+        &self,
+        tx: &'a (impl Datastore + DeltaStore),
+        params: &impl ParamResolver,
+        metrics: &mut ExecutionMetrics,
+        mut emit: impl FnMut(Row<'a>, Row<'a>),
+    ) -> Result<()> {
+        let join = self.0;
+        let mut probes = 0;
+        let mut bytes = 0;
+        join.lhs.execute(tx, params, metrics, &mut |tuple| {
+            probes += 1;
+            let key = eval_probe(&join.probe, &tuple, params, &mut bytes);
+            if let Some(rhs) = first_index_point(tx, join.source, join.rhs_table, join.rhs_index, &key)? {
+                let (Tuple::Row(lhs), Tuple::Row(rhs)) = (tuple, rhs) else {
+                    unreachable!("both inputs are base table scans")
+                };
+                if join.semijoin == Semi::Lhs {
+                    emit(lhs, rhs);
+                } else {
+                    emit(rhs, lhs);
+                }
+            }
+            Ok(())
+        })?;
+        metrics.index_seeks += probes;
+        metrics.rows_scanned += probes;
+        metrics.bytes_scanned += bytes;
         Ok(())
     }
 }

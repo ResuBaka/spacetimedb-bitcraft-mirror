@@ -1,6 +1,7 @@
 use crate::error::DBError;
 use crate::subscription::websocket_building::{BuildableWebsocketFormat, RowListBuilder as _, RowListBuilderSource};
 use anyhow::Result;
+use itertools::Itertools as _;
 use metrics::QueryMetrics;
 use module_subscription_manager::Plan;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -103,11 +104,10 @@ pub enum TableUpdateType {
 fn table_update_from_rows<F: BuildableWebsocketFormat>(
     rows: F::List,
     num_rows: u64,
-    metrics: ExecutionMetrics,
     table_id: TableId,
     table_name: TableName,
     update_type: TableUpdateType,
-) -> (ws_v1::TableUpdate<F>, ExecutionMetrics) {
+) -> ws_v1::TableUpdate<F> {
     let empty = F::List::default();
     let qu = match update_type {
         TableUpdateType::Subscribe => ws_v1::QueryUpdate {
@@ -123,13 +123,10 @@ fn table_update_from_rows<F: BuildableWebsocketFormat>(
     // after we release the tx lock.
     // There's no need to compress the inner table update too.
     let update = F::into_query_update(qu, ws_v1::Compression::None);
-    (
-        ws_v1::TableUpdate::new(
-            table_id,
-            table_name.into(),
-            ws_v1::SingleQueryUpdate { update, num_rows },
-        ),
-        metrics,
+    ws_v1::TableUpdate::new(
+        table_id,
+        table_name.into(),
+        ws_v1::SingleQueryUpdate { update, num_rows },
     )
 }
 
@@ -151,7 +148,12 @@ where
     F: BuildableWebsocketFormat,
 {
     execute_plan_for_view::<F>(plan_fragments, num_cols, num_private_cols, tx, params, rlb_pool).map(
-        |(rows, num_rows, metrics)| table_update_from_rows(rows, num_rows, metrics, table_id, table_name, update_type),
+        |(rows, num_rows, metrics)| {
+            (
+                table_update_from_rows(rows, num_rows, table_id, table_name, update_type),
+                metrics,
+            )
+        },
     )
 }
 
@@ -169,17 +171,86 @@ where
     F: BuildableWebsocketFormat,
 {
     execute_plan::<F>(plan_fragments, tx, params, rlb_pool).map(|(rows, num_rows, metrics)| {
-        table_update_from_rows(rows, num_rows, metrics, table_id, table_name, update_type)
+        (
+            table_update_from_rows(rows, num_rows, table_id, table_name, update_type),
+            metrics,
+        )
     })
 }
 
-/// Execute a collection of subscription queries in parallel
+type InitialUpdates<F> = (ws_v1::DatabaseUpdate<F>, ExecutionMetrics, Vec<QueryMetrics>);
+
+/// The caller has already authorized both queries and checked their row limits.
+/// Only share within this request and snapshot, and never bypass view projection.
+fn shared_initial_updates<F: BuildableWebsocketFormat>(
+    plans: [&Plan; 2],
+    tx: &(impl Datastore + DeltaStore),
+    pool: &impl RowListBuilderSource<F>,
+) -> Option<Result<InitialUpdates<F>, DBError>> {
+    let first = plans[0].plans_fragments().exactly_one().ok()?;
+    let second = plans[1].plans_fragments().exactly_one().ok()?;
+    let join = first.base_plan().shared_point_join(second.base_plan())?;
+    if first.is_view() || second.is_view() || first.table_ids().any(|id| tx.row_count(id) == 0) {
+        return None;
+    }
+
+    let start = std::time::Instant::now();
+    let mut metrics = ExecutionMetrics::default();
+    let mut count = 0;
+    let mut a = pool.take_row_list_builder();
+    let mut b = pool.take_row_list_builder();
+    if let Err(error) = join.execute(tx, first.params(), &mut metrics, |left, right| {
+        count += 1;
+        a.push(left);
+        b.push(right);
+    }) {
+        return Some(Err(DBError::WithSql {
+            sql: plans[0].sql().into(),
+            error: Box::new(DBError::Other(error)),
+        }));
+    }
+
+    // Each SQL examined the shared input and projected one row per match.
+    // The transaction charges the input once and the two outputs separately.
+    let logical_rows = metrics.rows_scanned + count;
+    metrics.rows_scanned += 2 * count;
+    let mut tables = Vec::with_capacity(2);
+    let mut per_query = Vec::with_capacity(2);
+    let elapsed = start.elapsed().as_micros() as u64;
+    for (plan, list) in [(first, a.finish()), (second, b.finish())] {
+        metrics.bytes_scanned += list.num_bytes();
+        metrics.bytes_sent_to_clients += list.num_bytes();
+        let name = plan.subscribed_table_name();
+        per_query.push(metrics::get_query_metrics(
+            name.clone(),
+            plan.scan_metrics(),
+            logical_rows as u64,
+            elapsed,
+        ));
+        tables.push(table_update_from_rows(
+            list,
+            count as u64,
+            plan.subscribed_table_id(),
+            name.clone(),
+            TableUpdateType::Subscribe,
+        ));
+    }
+    Some(Ok((ws_v1::DatabaseUpdate { tables }, metrics, per_query)))
+}
+
+/// Execute a collection of subscription queries, normally in parallel.
 pub fn execute_plans<F: BuildableWebsocketFormat>(
     plans: &[Arc<Plan>],
     tx: &(impl Datastore + DeltaStore + Sync),
     update_type: TableUpdateType,
     rlb_pool: &(impl Sync + RowListBuilderSource<F>),
 ) -> Result<(ws_v1::DatabaseUpdate<F>, ExecutionMetrics, Vec<QueryMetrics>), DBError> {
+    if let [first, second] = plans
+        && matches!(update_type, TableUpdateType::Subscribe)
+        && let Some(result) = shared_initial_updates([first, second], tx, rlb_pool)
+    {
+        return result;
+    }
     plans
         .par_iter()
         .flat_map_iter(|plan| plan.plans_fragments().map(|fragment| (plan.sql(), fragment)))
