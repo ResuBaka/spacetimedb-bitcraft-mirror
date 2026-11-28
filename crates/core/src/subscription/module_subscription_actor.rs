@@ -2246,6 +2246,79 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn paired_chunk_snapshot_shares_only_identical_lookups() -> anyhow::Result<()> {
+        let db = relational_db()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+        let res = db.create_table_for_test_with_the_works(
+            "res",
+            &[("id", AlgebraicType::U8)],
+            &[0.into()],
+            &[0.into()],
+            StAccess::Public,
+        )?;
+        let loc = db.create_table_for_test_with_the_works(
+            "loc",
+            &[("id", AlgebraicType::U8), ("chunk", AlgebraicType::U8)],
+            &[0.into(), 1.into()],
+            &[0.into()],
+            StAccess::Public,
+        )?;
+        commit_tx(
+            &db,
+            &subs,
+            [],
+            [
+                (res, product![4u8]),
+                (res, product![6u8]),
+                (loc, product![4u8, 1u8]),
+                (loc, product![5u8, 1u8]),
+                (loc, product![6u8, 2u8]),
+            ],
+        )?;
+        const R: &str = "select r.* from res r join loc l on r.id=l.id where l.chunk=1";
+        const L: &str = "select l.* from loc l join res r on l.id=r.id where l.chunk=1";
+        const OTHER: &str = "select l.* from loc l join res r on l.id=r.id where l.chunk=2";
+        for (client, queries, expected_seeks, loc_row) in [
+            (1, [R, L], 3, product![4u8, 1u8]),
+            (2, [L, R], 3, product![4u8, 1u8]),
+            (3, [R, OTHER], 5, product![6u8, 2u8]),
+        ] {
+            let id = client_id_from_u8(client);
+            let (sender, mut rx) = client_connection(id, &db);
+            let metrics = subscribe_multi(
+                &subs,
+                AuthCtx::new(db.owner_identity(), id.identity),
+                &queries,
+                sender,
+                &mut 0,
+            )
+            .await?;
+            assert_eq!(metrics.index_seeks, expected_seeks);
+            let Some(OutboundMessage::V1(SerializableMessage::Subscription(SubscriptionMessage {
+                result:
+                    SubscriptionResult::SubscribeMulti(SubscriptionData {
+                        data: ws_v1::FormatSwitch::Bsatn(update),
+                    }),
+                ..
+            }))) = rx.recv().await
+            else {
+                panic!("missing binary snapshot")
+            };
+            assert_eq!(update.tables.len(), 2);
+            for (table_id, row) in [(res, product![4u8]), (loc, loc_row)] {
+                let table = update.tables.iter().find(|t| t.table_id == table_id).unwrap();
+                assert_eq!(table.num_rows, 1);
+                let [ws_v1::CompressableQueryUpdate::Uncompressed(rows)] = table.updates.as_slice() else {
+                    panic!("expected one uncompressed update");
+                };
+                assert_eq!(rows.inserts.get(0).unwrap().as_ref(), row.to_bsatn_vec()?.as_slice());
+            }
+            subs.remove_subscriber(id);
+        }
+        Ok(())
+    }
+
     /// Insert rules into the RLS system table
     fn insert_rls_rules(
         db: &RelationalDB,
