@@ -2537,7 +2537,11 @@ impl TableIndex {
     /// Returns `Some(1)` if the index is unique.
     pub fn count(&self, value: &AlgebraicValue) -> Option<usize> {
         let key = self.key_from_algebraic_value(value);
-        match self.seek_point(&key).count() {
+        let count = match self.idx.seek_point(&key.key) {
+            TypedIndexPointIter::NonUnique(rows) => rows.count(),
+            TypedIndexPointIter::Unique(row) => row.count(),
+        };
+        match count {
             0 => None,
             n => Some(n),
         }

@@ -4,7 +4,7 @@ use crate::{
 };
 use spacetimedb_datastore::locking_tx_datastore::{state_view::StateView as _, NumDistinctValues};
 use spacetimedb_lib::{identity::AuthCtx, query::Delta};
-use spacetimedb_physical_plan::plan::{HashJoin, IndexProbe, IxJoin, IxScan, PhysicalPlan, TableScan};
+use spacetimedb_physical_plan::plan::{HashJoin, IndexProbe, IxJoin, IxScan, PhysicalExpr, PhysicalPlan, TableScan};
 use spacetimedb_primitives::{ColList, TableId};
 
 /// If the caller is not allowed to exceed the row limit,
@@ -67,6 +67,16 @@ pub fn estimate_rows_scanned(tx: &Tx, plan: &PhysicalPlan) -> u64 {
 
 /// Estimate the cardinality of a physical plan.
 pub fn row_estimate(tx: &Tx, plan: &PhysicalPlan) -> u64 {
+    // A literal point probe has a known input cardinality in this read transaction.
+    // Delta scans and probes whose keys depend on a parameter or an outer row do not.
+    if let PhysicalPlan::IxScan(scan, _) = plan
+        && scan.delta.is_none()
+        && let IndexProbe::Point(PhysicalExpr::Value(key)) = &scan.probe
+        && scan.index_cols().as_singleton().is_some()
+        && let Some(count) = tx.index_key_row_count(scan.schema.table_id, scan.index_id, key)
+    {
+        return scan.limit.map_or(count, |limit| count.min(limit));
+    }
     match plan {
         PhysicalPlan::TableScan(TableScan { limit: Some(n), .. }, _)
         | PhysicalPlan::IxScan(IxScan { limit: Some(n), .. }, _) => *n,

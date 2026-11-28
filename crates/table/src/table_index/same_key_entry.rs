@@ -156,6 +156,13 @@ static_assert_size!(SameKeyEntryIter, 16);
 impl Iterator for SameKeyEntryIter<'_> {
     type Item = RowPointer;
 
+    fn count(self) -> usize {
+        match self {
+            Self::Small(list) => list.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
+
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(list) => list.next(),
