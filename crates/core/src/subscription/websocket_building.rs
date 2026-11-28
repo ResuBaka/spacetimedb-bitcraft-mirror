@@ -21,6 +21,11 @@ pub trait RowListBuilder: Default {
     /// Push a row to the list in a serialized format.
     fn push(&mut self, row: impl ToBsatn + Serialize);
 
+    /// Called on an empty builder for an unfiltered, unprojected base scan.
+    fn try_push_table(&mut self, _table: &spacetimedb_table::table::Table) -> Option<u64> {
+        None
+    }
+
     /// Finish the in flight list, throwing away the capability to mutate.
     fn finish(self) -> Self::FinishedList;
 }
@@ -108,6 +113,15 @@ impl BsatnRowListBuilder {
 
 impl RowListBuilder for BsatnRowListBuilder {
     type FinishedList = ws_v1::BsatnRowList;
+
+    fn try_push_table(&mut self, table: &spacetimedb_table::table::Table) -> Option<u64> {
+        if !matches!(self.size_hint, RowSizeHintBuilder::Empty) {
+            return None;
+        }
+        let (width, count) = table.append_fixed_bsatn_rows(&mut self.rows_data)?;
+        self.size_hint = RowSizeHintBuilder::FixedSizeStatic(width);
+        Some(count)
+    }
 
     fn push(&mut self, row: impl ToBsatn + Serialize) {
         use RowSizeHintBuilder::*;

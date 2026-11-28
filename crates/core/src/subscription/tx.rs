@@ -135,6 +135,10 @@ impl Datastore for DeltaTx<'_> {
         self.tx.row_count(table_id)
     }
 
+    fn snapshot_table(&self, table_id: TableId) -> Option<&spacetimedb_table::table::Table> {
+        self.tx.snapshot_table(table_id)
+    }
+
     fn table_scan<'a>(&'a self, table_id: TableId) -> anyhow::Result<Self::TableIter<'a>> {
         self.tx.table_scan(table_id)
     }

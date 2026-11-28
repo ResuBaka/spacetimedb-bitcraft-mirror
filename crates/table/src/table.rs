@@ -1569,6 +1569,34 @@ impl Table {
         }
     }
 
+    /// Append live, fixed-width BSATN rows in scan order. Return the wire width
+    /// and count, or leave the buffer unchanged if no fixed-width list applies.
+    pub fn append_fixed_bsatn_rows(&self, buf: &mut impl BufReservedFill) -> Option<(u16, u64)> {
+        let layout = self.static_layout()?;
+        let width = layout.bsatn_length;
+        if width == 0 || self.row_count == 0 {
+            return None;
+        }
+        let total = usize::try_from(self.row_count).ok()?.checked_mul(usize::from(width))?;
+        let stride = self.row_size();
+        // SAFETY: each output slot is filled exactly once. The size, offsets
+        // and layout all come from the same immutably borrowed table. Only live
+        // slots are visited, in the same order as scan_rows, skipping padding.
+        unsafe {
+            buf.reserve_and_fill(total, |dest| {
+                let mut slots = dest.chunks_exact_mut(usize::from(width));
+                for page in self.pages().iter() {
+                    for offset in page.iter_fixed_len(stride) {
+                        let out = slots.next().expect("table row count too small");
+                        layout.serialize_row_into(out, page.get_row_data(offset, stride));
+                    }
+                }
+                assert!(slots.next().is_none(), "table row count too large");
+            });
+        }
+        Some((width, self.row_count))
+    }
+
     /// Returns a list of all present row pointers.
     pub fn scan_all_row_ptrs(&self) -> Vec<RowPointer> {
         let mut ptrs = Vec::with_capacity(self.row_count as usize);
@@ -2530,6 +2558,35 @@ pub(crate) mod test {
         // Does not perform validation.
         let schema = TableSchema::from_product_type(ty);
         Table::new(schema.into(), SquashedOffset::COMMITTED_STATE)
+    }
+
+    #[test]
+    fn fixed_snapshot_skips_padding_and_deleted_slots() {
+        let mut fixed = table(ProductType::from([AlgebraicType::U8, AlgebraicType::U64, AlgebraicType::U8]));
+        let pool = PagePool::new_for_test();
+        let mut blobs = HashMapBlobStore::default();
+        let mut packed = vec![42];
+        assert_eq!(fixed.append_fixed_bsatn_rows(&mut packed), None);
+        let mut deleted = Vec::new();
+        for key in 0..4096u64 {
+            let (_, row) = fixed.insert(&pool, &mut blobs, &product![1u8, key, 2u8]).unwrap();
+            if key % 3 == 0 {
+                deleted.push(row.pointer());
+            }
+        }
+        for ptr in deleted {
+            fixed.delete(&mut blobs, ptr, |_| ());
+        }
+        let mut reference = packed.clone();
+        for row in fixed.scan_rows(&blobs) {
+            row.to_bsatn_extend(&mut reference).unwrap();
+        }
+        assert_eq!(fixed.append_fixed_bsatn_rows(&mut packed), Some((10, 2730)));
+        assert_eq!(packed, reference);
+        let mut dynamic = table(ProductType::from([AlgebraicType::String]));
+        dynamic.insert(&pool, &mut blobs, &product!["text"]).unwrap();
+        assert_eq!(dynamic.append_fixed_bsatn_rows(&mut packed), None);
+        assert_eq!(packed, reference);
     }
 
     #[test]

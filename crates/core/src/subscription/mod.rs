@@ -7,7 +7,10 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use spacetimedb_client_api_messages::websocket::common::ByteListLen as _;
 use spacetimedb_client_api_messages::websocket::v1::{self as ws_v1};
 pub use spacetimedb_engine::metrics::ExecutionCounters;
-use spacetimedb_execution::{pipelined::PipelinedProject, Datastore, DeltaStore, Row};
+use spacetimedb_execution::{
+    pipelined::{PipelinedExecutor, PipelinedProject, PipelinedScan},
+    Datastore, DeltaStore, Row,
+};
 use spacetimedb_lib::metrics::ExecutionMetrics;
 use spacetimedb_physical_plan::plan::ParamResolver;
 use spacetimedb_primitives::{ColList, TableId};
@@ -62,12 +65,31 @@ pub fn execute_plan<'p, F>(
 where
     F: BuildableWebsocketFormat,
 {
-    build_list_with_executor(rlb_pool, |metrics, add| {
-        for fragment in plan_fragments {
-            fragment.execute(tx, params, metrics, add)?;
+    let mut list = rlb_pool.take_row_list_builder();
+    let mut metrics = ExecutionMetrics::default();
+    let mut count = 0;
+    for fragment in plan_fragments {
+        if count == 0
+            && let PipelinedProject::None(PipelinedExecutor::TableScan(PipelinedScan {
+                table,
+                limit: None,
+                delta: None,
+            })) = fragment
+            && let Some(table) = tx.snapshot_table(*table)
+            && let Some(rows) = list.try_push_table(table)
+        {
+            count = rows;
+            // Preserve the scan and whole-row projection operator counts.
+            metrics.rows_scanned += 2 * rows as usize;
+        } else {
+            fragment.execute(tx, params, &mut metrics, &mut |row| {
+                list.push(row);
+                count += 1;
+                Ok(())
+            })?;
         }
-        Ok(())
-    })
+    }
+    Ok(finish_list::<F>(list, count, metrics))
 }
 
 /// Returns a list built by passing a function `add` to `driver`,
@@ -86,10 +108,18 @@ pub fn build_list_with_executor<F: BuildableWebsocketFormat, R: ToBsatn + Serial
         Ok(())
     })?;
 
+    Ok(finish_list::<F>(list, count, metrics))
+}
+
+fn finish_list<F: BuildableWebsocketFormat>(
+    list: F::ListBuilder,
+    count: u64,
+    mut metrics: ExecutionMetrics,
+) -> (F::List, u64, ExecutionMetrics) {
     let list = list.finish();
     metrics.bytes_scanned += list.num_bytes();
     metrics.bytes_sent_to_clients += list.num_bytes();
-    Ok((list, count, metrics))
+    (list, count, metrics)
 }
 
 /// When collecting a table update are we inserting or deleting rows?

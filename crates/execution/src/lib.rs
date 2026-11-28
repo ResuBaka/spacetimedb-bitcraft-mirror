@@ -77,6 +77,12 @@ pub trait Datastore {
     /// Returns the number of rows in this table
     fn row_count(&self, table_id: TableId) -> u64;
 
+    /// A base table whose live slots exactly represent this transaction's scan.
+    /// Stores with local inserts/deletes must use their normal scan instead.
+    fn snapshot_table(&self, _table_id: TableId) -> Option<&spacetimedb_table::table::Table> {
+        None
+    }
+
     /// Scans and returns all of the rows in a table
     fn table_scan<'a>(&'a self, table_id: TableId) -> Result<Self::TableIter<'a>>;
 

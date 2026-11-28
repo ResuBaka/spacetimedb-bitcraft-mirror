@@ -55,6 +55,10 @@ impl Datastore for TxId {
             .unwrap_or_default()
     }
 
+    fn snapshot_table(&self, table_id: TableId) -> Option<&spacetimedb_table::table::Table> {
+        self.committed_state_shared_lock.get_table(table_id)
+    }
+
     fn table_scan<'a>(&'a self, table_id: TableId) -> anyhow::Result<Self::TableIter<'a>> {
         self.committed_state_shared_lock
             .table_scan(table_id)
