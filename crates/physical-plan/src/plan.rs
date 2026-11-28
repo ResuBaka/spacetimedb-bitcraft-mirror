@@ -1211,6 +1211,8 @@ pub struct IxScan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexProbe {
     Point(PhysicalExpr),
+    /// Distinct literal keys of a single-column index, sorted at plan time.
+    Points(Box<[AlgebraicValue]>),
     /// NOTE(centril): We currently never construct this variant.
     /// We do have non-ranged hash indices.
     /// This means that when we get around to using this variant,
@@ -1297,6 +1299,7 @@ impl IndexProbe {
     pub fn visit(&self, f: &mut impl FnMut(&PhysicalExpr)) {
         match self {
             Self::Point(expr) => expr.visit(f),
+            Self::Points(_) => {}
             Self::Range(lower, upper) => {
                 match lower {
                     Bound::Included(expr) | Bound::Excluded(expr) => expr.visit(f),
@@ -1313,6 +1316,7 @@ impl IndexProbe {
     pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut PhysicalExpr)) {
         match self {
             Self::Point(expr) => expr.visit_mut(f),
+            Self::Points(_) => {}
             Self::Range(lower, upper) => {
                 match lower {
                     Bound::Included(expr) | Bound::Excluded(expr) => expr.visit_mut(f),
@@ -2174,6 +2178,24 @@ mod tests {
         let db = SchemaViewer {
             schemas: vec![t.clone()],
         };
+
+        let plan_for = |predicate| {
+            let sql = format!("select * from t where {predicate}");
+            compile_select(parse_and_type_sub(&sql, &db).unwrap())
+                .optimize()
+                .unwrap()
+        };
+        let or = plan_for("(x = 3 or (1 = x or x = 3)) and w > 0");
+        let PhysicalPlan::Filter(input, _) = or.physical_plan() else {
+            panic!("expected to retain the residual filter: {or:?}");
+        };
+        assert!(
+            matches!(&**input, PhysicalPlan::IxScan(IxScan { probe: IndexProbe::Points(keys), .. }, _)
+            if **keys == [AlgebraicValue::U8(1), AlgebraicValue::U8(3)])
+        );
+        for fallback in ["x = 1 or w = 1", "x = 1 or x > 3", "y = 1 or y = 3"] {
+            assert!(!plan_for(fallback).any(&|op| matches!(op, PhysicalPlan::IxScan(..))));
+        }
 
         let sql = "select * from t where x = 3 and y = 4 and z = 5";
         let lp = parse_and_type_sub(sql, &db).unwrap();

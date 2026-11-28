@@ -96,6 +96,18 @@ pub fn row_estimate(tx: &Tx, plan: &PhysicalPlan) -> u64 {
             let cols = ix.index_cols().to_owned();
             index_row_est(tx, ix.schema.table_id, &cols)
         }
+        PhysicalPlan::IxScan(
+            ix @ IxScan {
+                probe: IndexProbe::Points(keys),
+                ..
+            },
+            _,
+        ) => {
+            let rows_per_key = index_row_est(tx, ix.schema.table_id, &ix.index_cols().to_owned());
+            rows_per_key
+                .saturating_mul(keys.len() as u64)
+                .min(tx.table_row_count(ix.schema.table_id).unwrap_or_default())
+        }
         PhysicalPlan::IxScan(IxScan { schema, .. }, _) => tx.table_row_count(schema.table_id).unwrap_or_default(),
         PhysicalPlan::Filter(input, _) => row_estimate(tx, input),
         PhysicalPlan::NLJoin(lhs, rhs) => row_estimate(tx, lhs).saturating_mul(row_estimate(tx, rhs)),
@@ -192,6 +204,7 @@ mod tests {
         let db = in_mem_db();
         create_table_t(&db, true);
         assert_eq!(2, estimate_for(&db, "select * from T where a = 0"));
+        assert_eq!(4, scanned_for(&db, "select * from T where a = 0 or a = 1 or a = 0"));
     }
 
     #[test]
