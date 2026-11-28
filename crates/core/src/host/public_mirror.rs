@@ -254,8 +254,12 @@ pub fn create_tables_from_module_def(stdb: &RelationalDB, module_def: &ModuleDef
     let (tx, ()) = stdb.with_auto_rollback(tx, |tx| {
         let mut table_defs: Vec<_> = module_def.tables().collect();
         table_defs.sort_by_key(|x| &x.name);
+        let adaptive_blocks = std::env::var_os("STDB_LAB_ENTITY_BLOCKS").as_deref() == Some(std::ffi::OsStr::new("1"));
         for def in table_defs {
             spacetimedb_engine::update::create_table_from_def(stdb, tx, module_def, def)?;
+            if adaptive_blocks && let Some(id) = tx.table_id_from_name(&def.name)? {
+                tx.enable_adaptive_unique_indexes(id)?;
+            }
         }
 
         let mut view_defs: Vec<_> = module_def.views().collect();

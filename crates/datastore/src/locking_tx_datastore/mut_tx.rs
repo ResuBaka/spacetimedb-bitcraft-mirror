@@ -1286,6 +1286,16 @@ impl MutTxId {
         Ok(row.map(|row| row.read_col(StTableFields::TableId).unwrap()))
     }
 
+    /// Enable density-based storage for every eligible committed index of a
+    /// newly created table. Staging tables keep ordinary B-trees.
+    pub fn enable_adaptive_unique_indexes(&mut self, table_id: TableId) -> Result<()> {
+        let (table, ..) = self.committed_state_write_lock.get_table_and_blob_store_mut(table_id)?;
+        for idx in table.indexes.values_mut() {
+            idx.use_blocks_if_empty();
+        }
+        Ok(())
+    }
+
     pub fn table_name_from_id(&self, table_id: TableId) -> Result<Option<Box<str>>> {
         self.iter_by_col_eq(ST_TABLE_ID, StTableFields::TableId, &table_id.into())
             .map(|mut iter| iter.next().map(|row| row.read_col(StTableFields::TableName).unwrap()))
