@@ -1950,8 +1950,13 @@ impl<'a> RowRef<'a> {
     /// as it must walk the table's `ProductTypeLayout`
     /// and heap-allocate various substructures of the `ProductValue`.
     pub fn to_product_value(&self) -> ProductValue {
-        let res = self
-            .serialize(ValueSerializer)
+        let layout = self.row_layout();
+        let (page, offset) = self.page_and_offset();
+        if layout.layout.fixed && layout.elements.iter().all(|field| field.ty.is_primitive()) {
+            return scalar_product_value(page.get_row_data(offset, layout.size()), layout);
+        }
+        // SAFETY: the RowRef ties this layout and its var-len references to a valid row.
+        let res = unsafe { serialize_row_from_page(ValueSerializer, page, self.blob_store, offset, layout) }
             .unwrap_or_else(|x| match x {})
             .into_product();
         // SAFETY: the top layer of a row when serialized is always a product.
@@ -2132,6 +2137,35 @@ impl<'a> RowRef<'a> {
             })
             .sum()
     }
+}
+
+/// Read flat scalar rows directly into the owned product. Each field has its
+/// own BFLATN offset; padding between fields is not part of any value.
+fn scalar_product_value(bytes: &Bytes, layout: &RowTypeLayout) -> ProductValue {
+    layout
+        .elements
+        .iter()
+        .map(|field| {
+            let src = &bytes[usize::from(field.offset)..];
+            match field.ty.as_primitive().expect("expected a flat scalar row") {
+                PrimitiveType::Bool => (src[0] != 0).into(),
+                PrimitiveType::U8 => src[0].into(),
+                PrimitiveType::I8 => (src[0] as i8).into(),
+                PrimitiveType::U16 => u16::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::I16 => i16::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::U32 => u32::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::I32 => i32::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::U64 => u64::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::I64 => i64::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::U128 => u128::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::I128 => i128::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::U256 => u256::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::I256 => i256::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::F32 => f32::from_le_bytes(*src.first_chunk().unwrap()).into(),
+                PrimitiveType::F64 => f64::from_le_bytes(*src.first_chunk().unwrap()).into(),
+            }
+        })
+        .collect()
 }
 
 impl Serialize for RowRef<'_> {
@@ -2725,6 +2759,34 @@ pub(crate) mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn materialize_padded_scalar_row() {
+        use AlgebraicType::*;
+        insert_retrieve_body(
+            [
+                Bool, I8, U8, I16, U16, I32, U32, I64, U64, I128, U128, I256, U256, F32, F64,
+            ],
+            product![
+                true,
+                -7i8,
+                250u8,
+                -1001i16,
+                1002u16,
+                i32::MIN,
+                u32::MAX,
+                i64::MIN,
+                u64::MAX,
+                i128::MIN,
+                u128::MAX,
+                i256::MIN,
+                u256::MAX,
+                -12.5f32,
+                3.25f64
+            ],
+        )
+        .unwrap();
     }
 
     #[test]
