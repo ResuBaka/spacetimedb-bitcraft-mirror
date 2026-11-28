@@ -8745,6 +8745,7 @@ version = "2.7.1"
 dependencies = [
  "arrayvec",
  "itertools 0.12.1",
+ "itoa",
  "paste",
  "prometheus 0.14.0",
 ]
