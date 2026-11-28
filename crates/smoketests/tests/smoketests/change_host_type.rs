@@ -123,5 +123,6 @@ fn assert_host_type(test: &Smoketest, host_type: HostType) {
     match host_type {
         HostType::Wasm => assert_eq!(&rows, &["0"]),
         HostType::Js => assert_eq!(&rows, &["1"]),
+        HostType::Mirror => unreachable!("this test only switches between wasm and js hosts"),
     }
 }
