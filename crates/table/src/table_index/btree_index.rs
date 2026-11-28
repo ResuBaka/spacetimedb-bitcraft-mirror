@@ -12,10 +12,7 @@ use std::collections::btree_map::{BTreeMap, Range, Values};
 pub struct BTreeIndex<K> {
     /// The map is backed by a `BTreeMap` for relating keys to values.
     ///
-    /// A value set is stored as a `SmallVec`.
-    /// This is an optimization over a `Vec<_>`
-    /// as we allow a single element to be stored inline
-    /// to improve performance for the common case of one element.
+    /// Up to two row pointers per key are stored inline.
     map: BTreeMap<K, SameKeyEntry>,
     /// The memoized number of rows indexed in `self.map`.
     num_rows: usize,
