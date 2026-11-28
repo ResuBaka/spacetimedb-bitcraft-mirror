@@ -1714,6 +1714,81 @@ impl Table {
         self.row_count
     }
 
+    /// Merge a small, validated replacement into the existing committed slots. If the old and
+    /// new keys of a non-unique integer index match, both the keys and their posted pointers
+    /// stay valid. Returns the ordinary delete and insert images in their respective scan orders.
+    /// `None` leaves the table unchanged.
+    ///
+    /// # Safety
+    /// `staged` must contain the final validated inserts for this table, and `deleted` must be
+    /// its complete set of distinct live delete pointers. This runs under the commit write lock:
+    /// no reader may observe the intermediate state while the other indexes are rebuilt.
+    pub unsafe fn try_merge_matching_secondary<const N: usize>(
+        &mut self,
+        blobs: &dyn BlobStore,
+        deleted: [RowPointer; N],
+        staged: &Table,
+        staged_blobs: &dyn BlobStore,
+    ) -> Option<(Arc<[ProductValue]>, Arc<[ProductValue]>)> {
+        if !(1..=2).contains(&N)
+            || staged.row_count != N as u64
+            || self.pointer_map.is_some()
+            || !self.inner.row_layout.layout.fixed
+            || !Arc::ptr_eq(&self.schema, &staged.schema)
+        {
+            return None;
+        }
+        let (keep_id, col) = self.indexes.iter().find_map(|(&id, index)| {
+            if index.is_unique() || !index.key_type().is_integer() {
+                return None;
+            }
+            index.indexed_columns().as_singleton().map(|col| (id, col.idx()))
+        })?;
+        let deletes = deleted.map(|ptr| {
+            self.get_row_ref(blobs, ptr)
+                .expect("validated committed delete")
+                .to_product_value()
+        });
+        let mut rows = staged.scan_rows(staged_blobs);
+        let new: [_; N] = std::array::from_fn(|_| rows.next().expect("validated staged insert"));
+        let inserts = new.map(|row| row.to_product_value());
+        let matches = |old: usize, new: usize| deletes[old].elements[col] == inserts[new].elements[col];
+        let mut order: [usize; N] = std::array::from_fn(|i| i);
+        if N == 2 && !matches(0, 0) && !matches(1, 1) && (matches(0, 1) || matches(1, 0)) {
+            order.swap(0, 1);
+        }
+        let destinations = order.map(|i| deleted[i]);
+        let keep: [bool; N] = std::array::from_fn(|i| matches(order[i], i));
+        // Remove all changed postings first, including both sides of a unique-key swap.
+        for (id, index) in &mut self.indexes {
+            for (i, ptr) in destinations.iter().copied().enumerate() {
+                if *id != keep_id || !keep[i] {
+                    // SAFETY: The slot is live and has the layout used to build its indexes.
+                    let row = unsafe { self.inner.get_row_ref_unchecked(blobs, self.squashed_offset, ptr) };
+                    assert!(unsafe { index.delete(row) });
+                }
+            }
+        }
+        let size = self.row_size();
+        for (ptr, row) in destinations.into_iter().zip(new) {
+            // Fixed BFLATN has no page-local references. This accessor invalidates the snapshot
+            // hash; occupancy, allocation, row count and blob statistics stay unchanged.
+            self.inner.pages[ptr.page_index()]
+                .get_fixed_row_data_mut(ptr.page_offset(), size)
+                .copy_from_slice(row.get_row_data());
+        }
+        for (id, index) in &mut self.indexes {
+            for (i, ptr) in destinations.iter().copied().enumerate() {
+                if *id != keep_id || !keep[i] {
+                    // SAFETY: The slot now contains a validated staged row of the same layout.
+                    let row = unsafe { self.inner.get_row_ref_unchecked(blobs, self.squashed_offset, ptr) };
+                    unsafe { index.check_and_insert(row) }.expect("validated merge violated a unique constraint");
+                }
+            }
+        }
+        Some((deletes.into(), inserts.into()))
+    }
+
     #[cfg(test)]
     fn reconstruct_num_rows(&self) -> u64 {
         self.pages().iter().map(|page| page.reconstruct_num_rows() as u64).sum()

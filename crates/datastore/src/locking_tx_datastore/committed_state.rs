@@ -552,13 +552,15 @@ impl CommittedState {
 
     pub(super) fn merge(
         &mut self,
-        tx_state: TxState,
+        mut tx_state: TxState,
         read_sets: ViewReadSets,
         view_instances: ViewInstanceTxState,
         ctx: &ExecutionContext,
     ) -> TxData {
         let mut tx_data = TxData::default();
         let mut truncates = IntSet::default();
+
+        self.merge_small_replacements(&mut tx_state, &mut tx_data);
 
         // First, apply deletes. This will free up space in the committed tables.
         self.merge_apply_deletes(
@@ -600,6 +602,44 @@ impl CommittedState {
         }
 
         tx_data
+    }
+
+    /// Consume both sides only for tables that can reuse their committed slots.
+    /// These tables remain nonempty, and their page and blob allocations don't change.
+    fn merge_small_replacements(&mut self, state: &mut TxState, data: &mut TxData) {
+        if !state.pending_schema_changes.is_empty() || state.insert_tables.is_empty() {
+            return;
+        }
+        state.delete_tables.retain(|id, deletes| {
+            if !(1..=2).contains(&deletes.len()) {
+                return true;
+            }
+            let Some(staged) = state.insert_tables.get(id) else {
+                return true;
+            };
+            if staged.row_count != deletes.len() as u64 || staged.get_schema().is_event {
+                return true;
+            }
+            let table = self.tables.get_mut(id).expect("table with committed deletes");
+            let mut ptrs = deletes.iter();
+            let first = ptrs.next().unwrap();
+            // SAFETY: This is the complete validated change for this table under the commit
+            // write lock. Schema changes use the normal merge instead.
+            let result = unsafe {
+                if let Some(second) = ptrs.next() {
+                    table.try_merge_matching_secondary(&self.blob_store, [first, second], staged, &state.blob_store)
+                } else {
+                    table.try_merge_matching_secondary(&self.blob_store, [first], staged, &state.blob_store)
+                }
+            };
+            let Some((old, new)) = result else { return true };
+            let name = &staged.get_schema().table_name;
+            data.set_deletes_for_table(*id, name, old);
+            data.set_inserts_for_table(*id, name, new);
+            let (.., pages) = state.insert_tables.remove(id).unwrap().consume_for_merge();
+            self.page_pool.put_many(pages);
+            false
+        });
     }
 
     fn merge_read_sets(&mut self, read_sets: ViewReadSets) {
