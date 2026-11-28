@@ -956,6 +956,34 @@ impl Table {
             })
     }
 
+    /// Try to match a product without staging it in a table. On `None` the
+    /// caller must use the general lookup, including its validation.
+    pub fn try_find_same_product(&self, blobs: &dyn BlobStore, row: &ProductValue) -> Option<RowPointer> {
+        let (index, col) = self
+            .indexes
+            .values()
+            .filter(|idx| idx.is_unique())
+            .find_map(|idx| idx.indexed_columns().as_singleton().map(|col| (idx, col)))?;
+        let fields = &self.get_row_type().elements;
+        // Row-to-row equality is bitwise for floats and compares encoded array
+        // bytes. Limit the direct comparison to fields with the same semantics.
+        // Validate before deriving the index key (which assumes the right type).
+        if fields.len() != row.elements.len()
+            || !fields.iter().zip(&row.elements).all(|(field, value)| {
+                let ty = &field.algebraic_type;
+                (ty.is_integer() || ty.is_bool() || ty.is_string())
+                    && !matches!(value, AlgebraicValue::Min | AlgebraicValue::Max)
+                    && ty.type_check(value, Typespace::EMPTY)
+            })
+        {
+            return None;
+        }
+        let key = index.key_from_algebraic_value(&row.elements[col.idx()]);
+        let ptr = index.seek_point(&key).next()?;
+        let existing = self.get_row_ref(blobs, ptr)?;
+        (existing == *row).then_some(ptr)
+    }
+
     /// Finds the [`RowPointer`] to the row in `target_table` equal, if any,
     /// to the row `needle_ptr` in `needle_table`,
     /// by any unique index in `target_table`.
