@@ -238,6 +238,33 @@ impl Fragments {
     }
 }
 
+/// An existence edge is used for pruning join queries when evaluating subscription updates.
+///
+/// For the inner join
+/// ```sql
+/// SELECT a.* FROM a JOIN b ON a.x = b.y
+/// ```
+/// a write to `a` can only change the result if `b` has a row whose `y`
+/// equals the written row's `x`, or if `b` was written in the same transaction.
+/// This holds whatever other filters the query has,
+/// so the check is a cheap necessary condition for evaluating the query.
+///
+/// Unlike a [`JoinEdge`] it needs neither a filter on the other table nor a unique index,
+/// only an index on the other table's join column.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExistenceEdge {
+    /// The table that was written, `a`
+    pub table: TableId,
+    /// The [`ColId`] for `a.x`
+    pub join_col: ColId,
+    /// The table to probe, `b`
+    pub other_table: TableId,
+    /// The [`ColId`] for `b.y`
+    pub other_join_col: ColId,
+    /// A single column index on `b.y`
+    pub other_index: IndexId,
+}
+
 /// A join edge is used for pruning queries when evaluating subscription updates.
 ///
 /// If we have the following subscriptions:
@@ -395,6 +422,8 @@ struct SubscriptionMetadata {
     search_args: Vec<(TableId, ColId, AlgebraicValue)>,
     /// Join edge used for pruning.
     join_edge: Option<(JoinEdge, AlgebraicValue)>,
+    /// Existence edges used for pruning, at most one per table of a two table join.
+    existence_edges: Vec<ExistenceEdge>,
     /// Scan classification used for runtime metrics.
     scan_metrics: SubscriptionPlanMetrics,
 }
@@ -551,6 +580,89 @@ impl SubscriptionPlan {
         self.metadata.join_edge.clone()
     }
 
+    /// Returns the existence edges for this query, if it has any.
+    ///
+    /// Requirements include:
+    /// 1. Exactly two distinct base tables, joined by one index join
+    /// 2. A single column join key
+    /// 3. No views
+    ///
+    /// An edge is only returned for a table
+    /// if the other table has a single column index on its join column.
+    pub fn existence_edges(&self) -> &[ExistenceEdge] {
+        &self.metadata.existence_edges
+    }
+
+    fn existence_edges_for_plan(plan_opt: &ProjectPlan, is_join: bool) -> Vec<ExistenceEdge> {
+        /// The base table of a plan that reads exactly one table without joining.
+        fn single_table(plan: &PhysicalPlan) -> Option<&Arc<TableSchema>> {
+            match plan {
+                PhysicalPlan::TableScan(TableScan { schema, .. }, _) => Some(schema),
+                PhysicalPlan::IxScan(scan, _) => Some(&scan.schema),
+                PhysicalPlan::Filter(input, _) => single_table(input),
+                _ => None,
+            }
+        }
+
+        /// An index of this table on exactly this column, if it has one.
+        fn single_col_index(schema: &TableSchema, col: ColId) -> Option<IndexId> {
+            let cols = ColList::new(col);
+            schema
+                .indexes
+                .iter()
+                .map(|index| index.index_id)
+                .find(|index_id| schema.col_list_for_index_id(*index_id) == cols)
+        }
+
+        if !is_join || plan_opt.reads_from_view(true) || plan_opt.reads_from_view(false) {
+            return vec![];
+        }
+
+        let mut n_joins = 0;
+        let mut edges = vec![];
+        plan_opt.visit(&mut |op| match op {
+            PhysicalPlan::IxJoin(join, _) => {
+                n_joins += 1;
+                let Some(lhs) = single_table(&join.lhs) else {
+                    return;
+                };
+                let Some((rhs_col, lhs_field)) = join.single_probe_field() else {
+                    return;
+                };
+                if lhs.table_id == join.rhs.table_id || lhs.is_event || join.rhs.is_event {
+                    return;
+                }
+                let lhs_col = ColId(lhs_field.field_pos as u16);
+                if join.rhs.col_list_for_index_id(join.rhs_index) == ColList::new(rhs_col) {
+                    edges.push(ExistenceEdge {
+                        table: lhs.table_id,
+                        join_col: lhs_col,
+                        other_table: join.rhs.table_id,
+                        other_join_col: rhs_col,
+                        other_index: join.rhs_index,
+                    });
+                }
+                if let Some(other_index) = single_col_index(lhs, lhs_col) {
+                    edges.push(ExistenceEdge {
+                        table: join.rhs.table_id,
+                        join_col: rhs_col,
+                        other_table: lhs.table_id,
+                        other_join_col: lhs_col,
+                        other_index,
+                    });
+                }
+            }
+            PhysicalPlan::HashJoin(..) | PhysicalPlan::NLJoin(..) => n_joins += 1,
+            _ => {}
+        });
+
+        if n_joins == 1 {
+            edges
+        } else {
+            vec![]
+        }
+    }
+
     fn join_edge_for_plan(
         plan_opt: &ProjectPlan,
         is_join: bool,
@@ -673,6 +785,7 @@ impl SubscriptionPlan {
                 reads_non_anonymous_view: plan_opt.reads_from_view(false),
                 search_args: plan_opt.physical_plan().search_args(&params),
                 join_edge: Self::join_edge_for_plan(&plan_opt, is_join, &params),
+                existence_edges: Self::existence_edges_for_plan(&plan_opt, is_join),
                 scan_metrics: SubscriptionPlanMetrics::from_physical_plan(plan_opt.physical_plan()),
             };
 

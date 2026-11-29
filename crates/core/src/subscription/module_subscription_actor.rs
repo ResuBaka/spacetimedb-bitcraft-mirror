@@ -436,6 +436,11 @@ impl ModuleSubscriptions {
         &self.relational_db
     }
 
+    /// Copy the delta-evaluation counters of every subscribed query.
+    pub fn query_eval_stats(&self) -> Vec<super::module_subscription_manager::QueryEvalSnapshot> {
+        self.subscriptions.read().query_eval_stats()
+    }
+
     // Recompute gauges to update metrics.
     pub fn update_gauges(&self) {
         let num_queries = self.subscriptions.read().calculate_gauge_stats();
@@ -3972,8 +3977,8 @@ mod tests {
         // Insert a non-matching row in `u`
         let metrics = commit_tx(&db, &subs, [], [(u_id, product![3u64, 0u64, 0u64])])?;
 
-        // We should have evaluated all of the queries
-        assert_eq!(metrics.delta_queries_evaluated, 4);
+        // The row has no join partner in `v`, so no query is evaluated
+        assert_eq!(metrics.delta_queries_evaluated, 0);
         assert_eq!(metrics.delta_queries_matched, 0);
 
         Ok(())
@@ -4094,6 +4099,102 @@ mod tests {
         commit_tx(&db, &subs, [], [(res, product![9u8])])?;
         let schema = ProductType::from([AlgebraicType::U8, AlgebraicType::U8]);
         assert_tx_update_for_table(rx.recv(), loc, &schema, [row], []).await;
+        Ok(())
+    }
+
+    /// Test that an unfiltered join is only evaluated for a write
+    /// if the written row has a join partner, or both tables were written,
+    /// and that no update is lost by pruning.
+    #[tokio::test]
+    async fn test_join_existence_pruning() -> anyhow::Result<()> {
+        let db = relational_db()?;
+
+        let client_id = client_id_from_u8(1);
+        let (tx, mut rx) = client_connection(client_id, &db);
+
+        let auth = AuthCtx::new(db.owner_identity(), client_id.identity);
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+
+        let cols = [("i", AlgebraicType::U64), ("a", AlgebraicType::U64)];
+        let u_id = db.create_table_for_test_with_the_works("u", &cols, &[0.into()], &[], StAccess::Public)?;
+        let v_id = db.create_table_for_test_with_the_works("v", &cols, &[0.into()], &[0.into()], StAccess::Public)?;
+        let schema = ProductType::from([AlgebraicType::U64, AlgebraicType::U64]);
+
+        commit_tx(&db, &subs, [], [(v_id, product![1u64, 0u64])])?;
+
+        let mut query_ids = 0;
+        subscribe_multi(
+            &subs,
+            auth,
+            &["select u.* from u join v on u.i = v.i"],
+            tx,
+            &mut query_ids,
+        )
+        .await?;
+        assert_matches!(
+            rx.recv().await,
+            Some(OutboundMessage::V1(SerializableMessage::Subscription(
+                SubscriptionMessage {
+                    result: SubscriptionResult::SubscribeMulti(_),
+                    ..
+                }
+            )))
+        );
+
+        // A row of `u` without a partner in `v`: not evaluated.
+        let metrics = commit_tx(&db, &subs, [], [(u_id, product![8u64, 0u64])])?;
+        assert_eq!(metrics.delta_queries_evaluated, 0);
+
+        // A row of `u` with a partner in `v`: evaluated and delivered.
+        let metrics = commit_tx(&db, &subs, [], [(u_id, product![1u64, 0u64])])?;
+        assert_eq!(metrics.delta_queries_evaluated, 1);
+        assert_eq!(metrics.delta_queries_matched, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [product![1u64, 0u64]], []).await;
+
+        // A row of `v` without a partner in `u`: not evaluated.
+        let metrics = commit_tx(&db, &subs, [], [(v_id, product![7u64, 0u64])])?;
+        assert_eq!(metrics.delta_queries_evaluated, 0);
+
+        // A row of `v` that gives an existing row of `u` a partner.
+        let metrics = commit_tx(&db, &subs, [], [(v_id, product![8u64, 0u64])])?;
+        assert_eq!(metrics.delta_queries_evaluated, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [product![8u64, 0u64]], []).await;
+
+        // Both sides inserted in one transaction.
+        let metrics = commit_tx(
+            &db,
+            &subs,
+            [],
+            [(u_id, product![5u64, 0u64]), (v_id, product![5u64, 0u64])],
+        )?;
+        assert_eq!(metrics.delta_queries_matched, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [product![5u64, 0u64]], []).await;
+
+        // Both sides deleted in one transaction: neither row has a partner afterwards,
+        // but the delete must still be delivered.
+        let metrics = commit_tx(
+            &db,
+            &subs,
+            [(u_id, product![5u64, 0u64]), (v_id, product![5u64, 0u64])],
+            [],
+        )?;
+        assert_eq!(metrics.delta_queries_matched, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [], [product![5u64, 0u64]]).await;
+
+        // Deleting only the partner in `v` removes the row of `u` from the result.
+        let metrics = commit_tx(&db, &subs, [(v_id, product![1u64, 0u64])], [])?;
+        assert_eq!(metrics.delta_queries_evaluated, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [], [product![1u64, 0u64]]).await;
+
+        // Deleting a row of `u` that has a partner.
+        let metrics = commit_tx(&db, &subs, [(u_id, product![8u64, 0u64])], [])?;
+        assert_eq!(metrics.delta_queries_evaluated, 1);
+        assert_tx_update_for_table(rx.recv(), u_id, &schema, [], [product![8u64, 0u64]]).await;
+
+        // Deleting a row of `u` that no longer has a partner: not evaluated.
+        let metrics = commit_tx(&db, &subs, [(u_id, product![1u64, 0u64])], [])?;
+        assert_eq!(metrics.delta_queries_evaluated, 0);
+
         Ok(())
     }
 
