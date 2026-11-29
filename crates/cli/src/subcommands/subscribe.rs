@@ -462,7 +462,11 @@ where
             ws_v1::ServerMessage::InitialSubscription(sub) => {
                 if let Some(module_def) = module_def {
                     let output = format_output_json_v1(&sub.database_update, module_def)?;
-                    tokio::io::stdout().write_all(output.as_bytes()).await?
+                    let mut stdout = tokio::io::stdout();
+                    stdout.write_all(output.as_bytes()).await?;
+                    // Tokio's stdout hands writes to a blocking task; flush so the
+                    // line is not lost if the process exits right after.
+                    stdout.flush().await?;
                 }
                 break;
             }
@@ -506,7 +510,11 @@ where
             ws_v2::ServerMessage::SubscribeApplied(sub) => {
                 if let Some(module_def) = module_def {
                     let output = format_output_json_query_rows(&sub.rows, module_def)?;
-                    tokio::io::stdout().write_all(output.as_bytes()).await?
+                    let mut stdout = tokio::io::stdout();
+                    stdout.write_all(output.as_bytes()).await?;
+                    // Tokio's stdout hands writes to a blocking task; flush so the
+                    // line is not lost if the process exits right after.
+                    stdout.flush().await?;
                 }
                 break;
             }
@@ -562,6 +570,9 @@ where
             }) => {
                 let output = format_output_json_v1(&update, module_def)?;
                 stdout.write_all(output.as_bytes()).await?;
+                // Flush before counting: once `-n` updates are counted the process
+                // exits, and an unflushed Tokio stdout write can be dropped.
+                stdout.flush().await?;
                 num_received.increment();
             }
             _ => continue,
@@ -602,6 +613,9 @@ where
             ws_v2::ServerMessage::TransactionUpdate(update) => {
                 let output = format_output_json_transaction_update(&update, module_def)?;
                 stdout.write_all(output.as_bytes()).await?;
+                // Flush before counting: once `-n` updates are counted the process
+                // exits, and an unflushed Tokio stdout write can be dropped.
+                stdout.flush().await?;
                 num_received.increment();
             }
             _ => continue,
