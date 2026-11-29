@@ -1401,6 +1401,20 @@ impl ModuleSubscriptions {
             return Ok((None, trapped));
         }
 
+        if let Some((metrics, qm)) = super::scan_snapshot::try_stream(
+            &self.relational_db.database_identity(),
+            &tx,
+            &queries,
+            &request,
+            &sender,
+            &self.broadcast_queue,
+        ) {
+            tx.metrics.merge(metrics);
+            record_query_metrics(&self.relational_db.database_identity(), vec![qm]);
+            subscription_metrics.num_queries_evaluated.inc();
+            return Ok((Some(metrics), trapped));
+        }
+
         let Ok((update, metrics)) = self.evaluate_queries(sender.clone(), &queries, &tx, TableUpdateType::Subscribe)
         else {
             self.remove_failed_subscription(subscription_metrics, sender.id, failed_subscription)?;
