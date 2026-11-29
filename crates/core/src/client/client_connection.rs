@@ -79,6 +79,9 @@ pub struct ClientConfig {
     /// confirmed to be durable. If `false`, updates will be delivered
     /// immediately.
     pub confirmed_reads: bool,
+    /// The client's source IP as reported by the fronting proxy, if any.
+    /// Used for the mirror's one-off query log and per-IP rate limit.
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 impl ClientConfig {
@@ -89,6 +92,7 @@ impl ClientConfig {
             compression: <_>::default(),
             tx_update_full: true,
             confirmed_reads: false,
+            client_ip: None,
         }
     }
 }

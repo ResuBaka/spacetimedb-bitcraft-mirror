@@ -1,4 +1,4 @@
-//! Isolated `GET /v1/mirrors` listener for public-mirror mode.
+//! Isolated `GET /v1/mirrors` and `GET /v1/one-off-queries` listener for public-mirror mode.
 //!
 //! Runs on a dedicated OS thread with its own single-threaded Tokio runtime so
 //! mirror readiness stays responsive while the main HTTP server is busy seeding.
@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use anyhow::Context;
 use axum::routing::get;
 use axum::{Json, Router};
+use spacetimedb::host::one_off_gate::OneOffGate;
 use spacetimedb_public_mirror_client::MirrorStatusRegistry;
 use tokio::net::TcpListener;
 
@@ -32,18 +33,22 @@ pub fn default_listen_addr(main_listen: &str) -> anyhow::Result<String> {
 }
 
 /// Spawn the sidecar HTTP server. Returns immediately; the thread runs until process exit.
-pub fn spawn(registry: Arc<MirrorStatusRegistry>, listen_addr: String) -> JoinHandle<()> {
+pub fn spawn(
+    registry: Arc<MirrorStatusRegistry>,
+    one_off_gate: Arc<OneOffGate>,
+    listen_addr: String,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("mirror-status-http".into())
         .spawn(move || {
-            if let Err(e) = run(listen_addr, registry) {
+            if let Err(e) = run(listen_addr, registry, one_off_gate) {
                 log::error!("mirror status HTTP server exited: {e:#}");
             }
         })
         .expect("spawn mirror-status-http thread")
 }
 
-fn run(listen_addr: String, registry: Arc<MirrorStatusRegistry>) -> anyhow::Result<()> {
+fn run(listen_addr: String, registry: Arc<MirrorStatusRegistry>, one_off_gate: Arc<OneOffGate>) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -57,6 +62,12 @@ fn run(listen_addr: String, registry: Arc<MirrorStatusRegistry>) -> anyhow::Resu
                     let registry = Arc::clone(&registry);
                     move || async move { Json(registry.snapshot()) }
                 }),
+            )
+            // OneOffQuery gate state and the recent request log (newest first).
+            // Carries client IPs: this listener is loopback-only, keep it that way.
+            .route(
+                "/v1/one-off-queries",
+                get(move || async move { Json(one_off_gate.snapshot()) }),
             )
             .route("/health", get(|| async { "ok" }));
 

@@ -2,8 +2,10 @@ use super::{
     ArgsTuple, FunctionArgs, InvalidProcedureArguments, InvalidReducerArguments, ReducerCallResult,
     ReducerCallResultWithTxOffset, ReducerId, ReducerOutcome, Scheduler,
 };
-use crate::client::messages::{OneOffQueryResponseMessage, ProcedureResultMessage, SerializableMessage};
-use crate::client::{ClientActorId, ClientConnectionSender, WsVersion};
+use crate::client::messages::{
+    OneOffQueryResponseMessage, OutboundMessage, ProcedureResultMessage, SerializableMessage,
+};
+use crate::client::{ClientActorId, ClientConnectionSender, ClientSendError, WsVersion};
 use crate::database_logger::{DatabaseLogger, LogLevel, Record};
 use crate::db::relational_db::{RelationalDB, Tx};
 use crate::db::sql::ast::SchemaViewer;
@@ -11,6 +13,7 @@ use crate::error::DBError;
 use crate::estimation::{check_row_limit, estimate_rows_scanned};
 use crate::hash::Hash;
 use crate::host::host_controller::{CallProcedureReturn, ProcedureCallResult};
+use crate::host::one_off_gate::{OneOffRecordInput, ScanLimitExceeded};
 use crate::host::scheduler::{CallScheduledFunctionError, CallScheduledFunctionResult, ScheduledFunctionParams};
 use crate::host::v8::{JsFatalHook, JsMainInstance, JsProcedureCallCompletion, JsProcedureInstance};
 pub use crate::host::wasm_common::module_host_actor::{InstanceCommon, WasmInstance};
@@ -242,6 +245,9 @@ pub struct ModuleInfo {
 pub struct MirrorPolicy {
     /// When true, OneOffQuery is rejected. CallReducer is always rejected when mirror_policy is Some.
     pub reject_one_off_query: bool,
+    /// Admission gate and request log for OneOffQuery when it is not rejected outright.
+    /// `None` runs every query unconditionally and unlogged.
+    pub one_off_gate: Option<Arc<super::one_off_gate::OneOffGate>>,
 }
 
 impl fmt::Debug for ModuleInfo {
@@ -1049,7 +1055,28 @@ pub(in crate::host) struct SqlCommandResult {
     pub(in crate::host) head: Vec<(RawIdentifier, AlgebraicType)>,
 }
 
-pub(in crate::host) type OneOffQueryResult = anyhow::Result<Option<ExecutionMetrics>>;
+/// How a one-off query ended, when the reply (rows or error) reached the client's queue.
+pub(in crate::host) enum OneOffQueryOutcome {
+    Rows(ExecutionMetrics),
+    /// The query itself failed; the error text was sent to the client.
+    QueryError {
+        message: String,
+        /// Refused by the mirror's scan-size cap rather than failing on its own.
+        scan_limited: bool,
+    },
+}
+
+impl OneOffQueryOutcome {
+    fn from_error(err: &anyhow::Error) -> Self {
+        Self::QueryError {
+            message: err.to_string(),
+            scan_limited: err.downcast_ref::<ScanLimitExceeded>().is_some(),
+        }
+    }
+}
+
+/// `Err` only for db-level problems (e.g. the client is gone).
+pub(in crate::host) type OneOffQueryResult = anyhow::Result<OneOffQueryOutcome>;
 
 pub(in crate::host) struct OneOffQueryJsonParams {
     db: Arc<RelationalDB>,
@@ -1059,6 +1086,8 @@ pub(in crate::host) struct OneOffQueryJsonParams {
     client: Arc<ClientConnectionSender>,
     message_id: Vec<u8>,
     timer: Instant,
+    /// Reject the query if its estimated scan exceeds this many rows.
+    scan_limit: Option<u64>,
 }
 
 pub(in crate::host) struct OneOffQueryBsatnParams {
@@ -1070,6 +1099,7 @@ pub(in crate::host) struct OneOffQueryBsatnParams {
     message_id: Vec<u8>,
     timer: Instant,
     rlb_pool: BsatnRowListBuilderPool,
+    scan_limit: Option<u64>,
 }
 
 pub(in crate::host) struct OneOffQueryV2Params {
@@ -1081,6 +1111,7 @@ pub(in crate::host) struct OneOffQueryV2Params {
     request_id: u32,
     timer: Instant,
     rlb_pool: BsatnRowListBuilderPool,
+    scan_limit: Option<u64>,
 }
 
 pub(in crate::host) enum OneOffQueryRequest {
@@ -1103,6 +1134,61 @@ impl OneOffQueryRequest {
             Self::Json(params) => params.timer,
             Self::Bsatn(params) => params.timer,
             Self::V2(params) => params.timer,
+        }
+    }
+
+    fn query(&self) -> &str {
+        match self {
+            Self::Json(params) => &params.query,
+            Self::Bsatn(params) => &params.query,
+            Self::V2(params) => &params.query,
+        }
+    }
+
+    fn client(&self) -> &Arc<ClientConnectionSender> {
+        match self {
+            Self::Json(params) => &params.client,
+            Self::Bsatn(params) => &params.client,
+            Self::V2(params) => &params.client,
+        }
+    }
+
+    fn protocol_label(&self) -> &'static str {
+        match self {
+            Self::Json(_) => "v1.json",
+            Self::Bsatn(_) => "v1.bsatn",
+            Self::V2(_) => "v2",
+        }
+    }
+
+    /// Answer the request with an error instead of running it.
+    fn reject(self, message: String) -> Result<(), ClientSendError> {
+        match self {
+            Self::Json(params) => params.client.send_message(
+                None,
+                OutboundMessage::V1(SerializableMessage::QueryText(OneOffQueryResponseMessage {
+                    message_id: params.message_id,
+                    error: Some(message),
+                    results: vec![],
+                    total_host_execution_duration: params.timer.elapsed().into(),
+                })),
+            ),
+            Self::Bsatn(params) => params.client.send_message(
+                None,
+                OutboundMessage::V1(SerializableMessage::QueryBinary(OneOffQueryResponseMessage {
+                    message_id: params.message_id,
+                    error: Some(message),
+                    results: vec![],
+                    total_host_execution_duration: params.timer.elapsed().into(),
+                })),
+            ),
+            Self::V2(params) => params.client.send_message(
+                None,
+                OutboundMessage::V2(ws_v2::ServerMessage::OneOffQueryResult(ws_v2::OneOffQueryResult {
+                    request_id: params.request_id,
+                    result: Err(message.into()),
+                })),
+            ),
         }
     }
 
@@ -3497,6 +3583,7 @@ impl ModuleHost {
             client,
             message_id,
             timer,
+            scan_limit: self.one_off_scan_limit(),
         };
         log::debug!("One-off query: {}", params.query);
         self.one_off_query_with_params(OneOffQueryRequest::Json(params)).await
@@ -3524,23 +3611,96 @@ impl ModuleHost {
             message_id,
             timer,
             rlb_pool,
+            scan_limit: self.one_off_scan_limit(),
         };
         log::debug!("One-off query: {}", params.query);
         self.one_off_query_with_params(OneOffQueryRequest::Bsatn(params)).await
+    }
+
+    /// The mirror's scan-size cap for one-off queries, if any.
+    fn one_off_scan_limit(&self) -> Option<u64> {
+        let gate = self.info.mirror_policy.as_ref()?.one_off_gate.as_ref()?;
+        gate.config().max_scan_rows
     }
 
     async fn one_off_query_with_params(&self, request: OneOffQueryRequest) -> Result<(), anyhow::Error> {
         // public-mirror-v1 has no guest instance; run the query on the DB thread.
         if self.is_public_mirror() {
             let info = self.info.clone();
+            let gate = info.mirror_policy.as_ref().and_then(|p| p.one_off_gate.clone());
+            let database = info.database_identity;
+            let ip = request.client().config.client_ip;
+            let identity = request.client().id.identity;
+            let protocol = request.protocol_label();
+
+            // Admission never queues: a refused query is answered right here,
+            // without touching the database thread.
+            let permit = match &gate {
+                Some(gate) => match gate.admit(database, ip) {
+                    Ok(permit) => Some(permit),
+                    Err(reject) => {
+                        gate.record(OneOffRecordInput {
+                            database,
+                            ip,
+                            identity,
+                            protocol,
+                            outcome: reject.outcome(),
+                            queue: request.timer().elapsed(),
+                            exec: Duration::ZERO,
+                            rows_scanned: 0,
+                            bytes_scanned: 0,
+                            bytes_out: 0,
+                            query: request.query(),
+                            error: None,
+                        });
+                        return request.reject(reject.to_string()).map_err(Into::into);
+                    }
+                },
+                None => None,
+            };
+
             return self
                 .run_on_mirror_thread(move || {
+                    // Held until the query has left the database thread.
+                    let _permit = permit;
                     let timer = request.timer();
+                    let queue = timer.elapsed();
+                    let query = gate.as_ref().map(|_| request.query().to_owned());
+                    let started = Instant::now();
                     let res = request.run();
+                    let exec = started.elapsed();
                     if let Err(err) = &res {
                         log::warn!("mirror one-off query failed: {err:#}");
                     }
                     ModuleHost::record_one_off_query_round_trip(&info, timer);
+                    if let (Some(gate), Some(query)) = (&gate, &query) {
+                        let send_error = res.as_ref().err().map(|e| format!("{e:#}"));
+                        let (outcome, metrics, error) = match &res {
+                            Ok(OneOffQueryOutcome::Rows(metrics)) => ("ok", Some(metrics), None),
+                            Ok(OneOffQueryOutcome::QueryError {
+                                message,
+                                scan_limited: true,
+                            }) => ("rejected_scan", None, Some(message.as_str())),
+                            Ok(OneOffQueryOutcome::QueryError { message, .. }) => {
+                                ("error", None, Some(message.as_str()))
+                            }
+                            Err(_) => ("error", None, send_error.as_deref()),
+                        };
+                        gate.record(OneOffRecordInput {
+                            database,
+                            ip,
+                            identity,
+                            protocol,
+                            outcome,
+                            queue,
+                            exec,
+                            rows_scanned: metrics.map_or(0, |m| m.rows_scanned as u64),
+                            bytes_scanned: metrics.map_or(0, |m| m.bytes_scanned as u64),
+                            bytes_out: metrics.map_or(0, |m| m.bytes_sent_to_clients as u64),
+                            query,
+                            error,
+                        });
+                    }
                     res.map(|_| ())
                 })
                 .await
@@ -3587,6 +3747,7 @@ impl ModuleHost {
             client,
             message_id,
             timer,
+            scan_limit,
         } = params;
         Self::one_off_query_v1_inner(
             db,
@@ -3596,6 +3757,7 @@ impl ModuleHost {
             client,
             message_id,
             timer,
+            scan_limit,
             JsonRowListBuilderFakePool,
             |msg: OneOffQueryResponseMessage<ws_v1::JsonFormat>| msg.into(),
         )
@@ -3611,6 +3773,7 @@ impl ModuleHost {
             message_id,
             timer,
             rlb_pool,
+            scan_limit,
         } = params;
         Self::one_off_query_v1_inner(
             db,
@@ -3620,6 +3783,7 @@ impl ModuleHost {
             client,
             message_id,
             timer,
+            scan_limit,
             rlb_pool,
             |msg: OneOffQueryResponseMessage<ws_v1::BsatnFormat>| msg.into(),
         )
@@ -3630,6 +3794,7 @@ impl ModuleHost {
         tx: &Tx,
         auth: &AuthCtx,
         query: &str,
+        scan_limit: Option<u64>,
         rlb_pool: &impl RowListBuilderSource<F>,
         into_rows: impl FnOnce(RawIdentifier, F::List) -> R,
     ) -> Result<(R, ExecutionMetrics), anyhow::Error> {
@@ -3663,6 +3828,18 @@ impl ModuleHost {
             |plan, tx| estimate_rows_scanned(tx, plan),
             auth,
         )?;
+
+        // The mirror's own cap. Unlike `check_row_limit` it applies to every
+        // caller: on a mirror the query runs on the thread that applies
+        // upstream transactions, and it cannot be cancelled once started.
+        if let Some(limit) = scan_limit {
+            let estimate = optimized
+                .iter()
+                .fold(0u64, |acc, plan| acc.saturating_add(estimate_rows_scanned(tx, plan)));
+            if estimate > limit {
+                return Err(anyhow::Error::new(ScanLimitExceeded { estimate, limit }));
+            }
+        }
 
         let return_table = || optimized.first().and_then(|plan| plan.return_table());
 
@@ -3700,6 +3877,7 @@ impl ModuleHost {
         client: Arc<ClientConnectionSender>,
         message_id: Vec<u8>,
         timer: Instant,
+        scan_limit: Option<u64>,
         rlb_pool: impl RowListBuilderSource<F>,
         // We take this because we only have a way to convert with the concrete types (Bsatn and Json)
         into_message: impl FnOnce(OneOffQueryResponseMessage<F>) -> SerializableMessage,
@@ -3711,12 +3889,12 @@ impl ModuleHost {
             db.report_read_tx_metrics(reducer, tx_metrics);
         });
 
-        let result = Self::execute_one_off_query(&db, &tx, &auth, &query, &rlb_pool, |table_name, rows| {
+        let result = Self::execute_one_off_query(&db, &tx, &auth, &query, scan_limit, &rlb_pool, |table_name, rows| {
             ws_v1::OneOffTable { table_name, rows }
         });
 
         let total_host_execution_duration = timer.elapsed().into();
-        let (message, metrics): (SerializableMessage, Option<ExecutionMetrics>) = match result {
+        let (message, outcome): (SerializableMessage, OneOffQueryOutcome) = match result {
             Ok((rows, metrics)) => {
                 tx.metrics.merge(metrics);
                 (
@@ -3726,7 +3904,7 @@ impl ModuleHost {
                         results: vec![rows],
                         total_host_execution_duration,
                     }),
-                    Some(metrics),
+                    OneOffQueryOutcome::Rows(metrics),
                 )
             }
             Err(err) => (
@@ -3736,12 +3914,12 @@ impl ModuleHost {
                     results: vec![],
                     total_host_execution_duration,
                 }),
-                None,
+                OneOffQueryOutcome::from_error(&err),
             ),
         };
 
         subscriptions.send_client_message(client, message, (&*tx, tx_offset_receiver))?;
-        Ok(metrics)
+        Ok(outcome)
     }
 
     /// Execute a one-off query for v2 clients and send the results to the given client.
@@ -3767,6 +3945,7 @@ impl ModuleHost {
             request_id,
             timer: _timer,
             rlb_pool,
+            scan_limit: self.one_off_scan_limit(),
         };
         log::debug!("One-off query: {}", params.query);
         self.one_off_query_with_params(OneOffQueryRequest::V2(params)).await
@@ -3782,6 +3961,7 @@ impl ModuleHost {
             request_id,
             timer: _,
             rlb_pool,
+            scan_limit,
         } = params;
         let (tx_offset_sender, tx_offset_receiver) = oneshot::channel();
         let mut tx = scopeguard::guard(db.begin_tx(Workload::Sql), |tx| {
@@ -3790,12 +3970,17 @@ impl ModuleHost {
             db.report_read_tx_metrics(reducer, tx_metrics);
         });
 
-        let result =
-            Self::execute_one_off_query::<ws_v1::BsatnFormat, _>(&db, &tx, &auth, &query, &rlb_pool, |table, rows| {
-                ws_v2::SingleTableRows { table, rows }
-            });
+        let result = Self::execute_one_off_query::<ws_v1::BsatnFormat, _>(
+            &db,
+            &tx,
+            &auth,
+            &query,
+            scan_limit,
+            &rlb_pool,
+            |table, rows| ws_v2::SingleTableRows { table, rows },
+        );
 
-        let (message, metrics) = match result {
+        let (message, outcome) = match result {
             Ok((rows, metrics)) => {
                 tx.metrics.merge(metrics);
                 (
@@ -3805,7 +3990,7 @@ impl ModuleHost {
                             tables: vec![rows].into_boxed_slice(),
                         }),
                     },
-                    Some(metrics),
+                    OneOffQueryOutcome::Rows(metrics),
                 )
             }
             Err(err) => (
@@ -3813,12 +3998,12 @@ impl ModuleHost {
                     request_id,
                     result: Err(err.to_string().into()),
                 },
-                None,
+                OneOffQueryOutcome::from_error(&err),
             ),
         };
 
         subscriptions.send_one_off_query_message_v2(client, message, tx_offset_receiver)?;
-        Ok(metrics)
+        Ok(outcome)
     }
 
     pub(in crate::host) fn record_one_off_query_round_trip(info: &ModuleInfo, timer: Instant) {
@@ -3936,6 +4121,7 @@ mod tests {
             compression: ws_v1::Compression::None,
             tx_update_full: true,
             confirmed_reads: false,
+            client_ip: None,
         }
     }
 
@@ -3973,6 +4159,7 @@ mod tests {
             request_id: 42,
             timer: std::time::Instant::now(),
             rlb_pool: subs.bsatn_rlb_pool.clone(),
+            scan_limit: None,
         })?;
 
         runtime.block_on(async {
@@ -4009,6 +4196,7 @@ mod tests {
             request_id: 7,
             timer: std::time::Instant::now(),
             rlb_pool: subs.bsatn_rlb_pool.clone(),
+            scan_limit: None,
         })?;
 
         runtime.block_on(async {
@@ -4019,6 +4207,164 @@ mod tests {
                     assert!(!err.is_empty());
                 }
                 other => panic!("Expected v2 OneOffQueryResult, got: {other:?}"),
+            }
+        });
+
+        Ok(())
+    }
+
+    /// The mirror's scan cap answers the client with an error and reports the
+    /// refusal as such, without running the query; a query under the cap runs.
+    #[test]
+    fn one_off_query_scan_limit_rejects_over_and_admits_under() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let _rt = runtime.enter();
+
+        let TestDB { db, .. } = TestDB::in_memory()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+
+        let schema = [("id", AlgebraicType::U8)];
+        let table_id = db.create_table_for_test("t", &schema, &[])?;
+        with_auto_commit(&db, |tx| {
+            for i in 0..5_u8 {
+                insert(&db, tx, table_id, &product![i])?;
+            }
+            Ok::<(), crate::error::DBError>(())
+        })?;
+
+        let run = |scan_limit: Option<u64>| {
+            let (sender, receiver) = setup_client(&db);
+            let auth = AuthCtx::new(db.owner_identity(), sender.id.identity);
+            let outcome = ModuleHost::one_off_query_v2_inner(super::OneOffQueryV2Params {
+                db: db.clone(),
+                subscriptions: subs.clone(),
+                auth,
+                query: "select * from t".to_string(),
+                client: sender,
+                request_id: 1,
+                timer: std::time::Instant::now(),
+                rlb_pool: subs.bsatn_rlb_pool.clone(),
+                scan_limit,
+            });
+            (outcome, receiver)
+        };
+
+        let (outcome, mut receiver) = run(Some(4));
+        match outcome? {
+            super::OneOffQueryOutcome::QueryError { message, scan_limited } => {
+                assert!(scan_limited, "expected a scan-limit refusal, got: {message}");
+                assert!(message.contains("exceeds the limit of 4 rows"), "{message}");
+            }
+            super::OneOffQueryOutcome::Rows(_) => panic!("query over the scan limit ran"),
+        }
+        runtime.block_on(async {
+            match receiver.recv().await {
+                Some(OutboundMessage::V2(ws_v2::ServerMessage::OneOffQueryResult(result))) => {
+                    let err = result.result.expect_err("expected the scan-limit error");
+                    assert!(err.contains("estimated scan of 5 rows"), "{err}");
+                }
+                other => panic!("Expected v2 OneOffQueryResult, got: {other:?}"),
+            }
+        });
+
+        let (outcome, _receiver) = run(Some(5));
+        match outcome? {
+            // The engine's own counter over-reports (10 for this 5-row scan), so only
+            // check that the query ran and was measured.
+            super::OneOffQueryOutcome::Rows(metrics) => assert!(metrics.rows_scanned >= 5),
+            super::OneOffQueryOutcome::QueryError { message, .. } => panic!("query at the limit failed: {message}"),
+        }
+
+        // An ordinary query error is not reported as a scan refusal.
+        let (sender, _receiver) = setup_client(&db);
+        let auth = AuthCtx::new(db.owner_identity(), sender.id.identity);
+        let outcome = ModuleHost::one_off_query_v2_inner(super::OneOffQueryV2Params {
+            db: db.clone(),
+            subscriptions: subs.clone(),
+            auth,
+            query: "select * from missing_table".to_string(),
+            client: sender,
+            request_id: 2,
+            timer: std::time::Instant::now(),
+            rlb_pool: subs.bsatn_rlb_pool.clone(),
+            scan_limit: Some(4),
+        })?;
+        assert!(matches!(
+            outcome,
+            super::OneOffQueryOutcome::QueryError {
+                scan_limited: false,
+                ..
+            }
+        ));
+
+        Ok(())
+    }
+
+    /// A gate refusal is answered in the client's own protocol with the
+    /// request's id, so SDKs resolve the pending query instead of hanging.
+    #[test]
+    fn one_off_query_reject_replies_in_client_protocol() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let _rt = runtime.enter();
+
+        let TestDB { db, .. } = TestDB::in_memory()?;
+        let subs = ModuleSubscriptions::for_test_enclosing_runtime(db.clone());
+
+        // v2
+        let (sender, mut receiver) = setup_client(&db);
+        let auth = AuthCtx::new(db.owner_identity(), sender.id.identity);
+        super::OneOffQueryRequest::V2(super::OneOffQueryV2Params {
+            db: db.clone(),
+            subscriptions: subs.clone(),
+            auth: auth.clone(),
+            query: "select * from t".to_string(),
+            client: sender,
+            request_id: 99,
+            timer: std::time::Instant::now(),
+            rlb_pool: subs.bsatn_rlb_pool.clone(),
+            scan_limit: None,
+        })
+        .reject("OneOffQuery unavailable: test".to_string())?;
+        runtime.block_on(async {
+            match receiver.recv().await {
+                Some(OutboundMessage::V2(ws_v2::ServerMessage::OneOffQueryResult(result))) => {
+                    assert_eq!(result.request_id, 99);
+                    assert_eq!(
+                        &*result.result.expect_err("expected error"),
+                        "OneOffQuery unavailable: test"
+                    );
+                }
+                other => panic!("Expected v2 OneOffQueryResult, got: {other:?}"),
+            }
+        });
+
+        // v1 JSON
+        let client_id = ClientActorId::for_test(Identity::ZERO);
+        let config = ClientConfig {
+            protocol: Protocol::Text,
+            version: WsVersion::V1,
+            ..v2_client_config()
+        };
+        let (sender, mut receiver) = ClientConnectionSender::dummy_with_channel(client_id, config, db.clone());
+        super::OneOffQueryRequest::Json(super::OneOffQueryJsonParams {
+            db: db.clone(),
+            subscriptions: subs.clone(),
+            auth,
+            query: "select * from t".to_string(),
+            client: Arc::new(sender),
+            message_id: vec![7],
+            timer: std::time::Instant::now(),
+            scan_limit: None,
+        })
+        .reject("OneOffQuery unavailable: test".to_string())?;
+        runtime.block_on(async {
+            match receiver.recv().await {
+                Some(OutboundMessage::V1(crate::client::messages::SerializableMessage::QueryText(msg))) => {
+                    assert_eq!(msg.message_id, vec![7]);
+                    assert_eq!(msg.error.as_deref(), Some("OneOffQuery unavailable: test"));
+                    assert!(msg.results.is_empty());
+                }
+                other => panic!("Expected v1 OneOffQueryResponse, got: {other:?}"),
             }
         });
 

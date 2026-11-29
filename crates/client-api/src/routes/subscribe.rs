@@ -125,12 +125,21 @@ pub async fn handle_websocket<S>(
         confirmed,
     }): Query<SubscribeQueryParams>,
     forwarded_for: Option<TypedHeader<XForwardedFor>>,
+    headers: http::HeaderMap,
     Extension(auth): Extension<SpacetimeAuth>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Result<impl IntoResponse>
 where
     S: NodeDelegate + ControlStateDelegate + HasWebSocketOptions + Authorization,
 {
+    // Prefer `X-Real-IP`: the fronting proxy sets it to the peer address, whereas the
+    // first `X-Forwarded-For` entry is whatever the client chose to send.
+    let client_ip = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+        .or(forwarded_for.as_ref().map(|TypedHeader(XForwardedFor(ip))| *ip));
+
     if connection_id.is_some() {
         // TODO: Bump this up to `log::warn!` after removing the client SDKs' uses of that parameter.
         log::debug!("The connection_id query parameter to the subscribe HTTP endpoint is internal and will be removed in a future version of SpacetimeDB.");
@@ -237,6 +246,7 @@ where
         compression,
         tx_update_full: !light,
         confirmed_reads: resolve_confirmed_reads_default(negotiated.version, confirmed),
+        client_ip,
     };
 
     // TODO: Should also maybe refactor the code and the protocol to allow a single websocket

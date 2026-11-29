@@ -14,6 +14,7 @@ use clap::{Arg, ArgMatches};
 use spacetimedb::config::{parse_config, CertificateAuthority};
 use spacetimedb::db::persistence::{CommitlogConfig, DurabilityConfig};
 use spacetimedb::db::{self, Storage};
+use spacetimedb::host::one_off_gate::{OneOffGate, OneOffGateConfig};
 use spacetimedb::host::MirrorPolicy;
 use spacetimedb::messages::control_db::{Database, HostType, Replica};
 use spacetimedb::startup::{self, TracingOptions};
@@ -179,6 +180,48 @@ pub fn cli() -> clap::Command {
                 .help("In public-mirror-v1 mode, also reject OneOffQuery (allowed by default)"),
         )
         .arg(
+            Arg::new("one_off_query_max_load")
+                .long("one-off-query-max-load")
+                .help(
+                    "Admit OneOffQuery only while the host's 1-minute load average is below this \
+                     (e.g. 8.0 on an 8-core host). Refused queries get an error reply; nothing is queued. \
+                     Default: no load check.",
+                )
+                .requires("public_mirror_v1")
+                .value_parser(clap::value_parser!(f64)),
+        )
+        .arg(
+            Arg::new("one_off_query_max_concurrent")
+                .long("one-off-query-max-concurrent")
+                .help(
+                    "OneOffQuery executions allowed at once across all mirrored databases \
+                     (each database additionally runs at most one at a time).",
+                )
+                .requires("public_mirror_v1")
+                .value_parser(clap::value_parser!(usize))
+                .default_value("2"),
+        )
+        .arg(
+            Arg::new("one_off_query_max_scan_rows")
+                .long("one-off-query-max-scan-rows")
+                .help(
+                    "Reject a OneOffQuery whose estimated scan exceeds this many rows. A query runs on \
+                     its database's ingest thread and cannot be cancelled, so this bounds the stall. \
+                     0 disables the check.",
+                )
+                .requires("public_mirror_v1")
+                .value_parser(clap::value_parser!(u64))
+                .default_value("500000"),
+        )
+        .arg(
+            Arg::new("one_off_query_per_ip_per_min")
+                .long("one-off-query-per-ip-per-min")
+                .help("OneOffQuery requests per minute allowed per source IP. 0 disables the check.")
+                .requires("public_mirror_v1")
+                .value_parser(clap::value_parser!(u32))
+                .default_value("30"),
+        )
+        .arg(
             Arg::new("mirror_subscribe_concurrency")
                 .long("mirror-subscribe-concurrency")
                 .help(
@@ -282,6 +325,18 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
     let non_interactive = args.get_flag("non_interactive");
     let public_mirror_v1 = args.get_flag("public_mirror_v1");
     let reject_one_off_query = args.get_flag("reject_one_off_query");
+    let one_off_gate_config = OneOffGateConfig {
+        max_load: args.get_one::<f64>("one_off_query_max_load").copied(),
+        max_concurrent: *args.get_one::<usize>("one_off_query_max_concurrent").unwrap(),
+        max_scan_rows: args
+            .get_one::<u64>("one_off_query_max_scan_rows")
+            .copied()
+            .filter(|n| *n > 0),
+        per_ip_per_min: args
+            .get_one::<u32>("one_off_query_per_ip_per_min")
+            .copied()
+            .filter(|n| *n > 0),
+    };
     let cert_dir = args.get_one::<spacetimedb_paths::cli::ConfigDir>("jwt_key_dir");
     let certs = Option::zip(
         args.get_one::<PubKeyPath>("jwt_pub_key_path").cloned(),
@@ -416,6 +471,16 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
     worker_metrics::spawn_bsatn_rlb_pool_stats(listen_addr.clone(), ctx.bsatn_rlb_pool().clone());
 
     let mirror_mode = mirrors.is_some();
+    // OneOffQuery admission gate + request log, shared by every mirrored database.
+    let one_off_gate = OneOffGate::new(one_off_gate_config);
+    if mirror_mode {
+        one_off_gate.spawn_load_sampler();
+        if reject_one_off_query {
+            log::info!("public-mirror: OneOffQuery rejected (--reject-one-off-query)");
+        } else {
+            log::info!("public-mirror: OneOffQuery gated: {:?}", one_off_gate.config());
+        }
+    }
     // Embedded BitCraft cache (--bitcraft-cache): one FeedManager + observer
     // registry shared by every mirror; each mirror registers its region
     // during bootstrap, before its upstream loop can dispatch.
@@ -479,6 +544,7 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
                 mirror_tables.clone(),
                 mirror_event_tables.clone(),
                 reject_one_off_query,
+                Arc::clone(&one_off_gate),
                 Arc::clone(&subscribe_gate),
                 coordinator_socket.clone(),
                 cache_ctx.clone(),
@@ -591,7 +657,11 @@ pub async fn exec(args: &ArgMatches, db_cores: JobCores) -> anyhow::Result<()> {
         } else {
             status_addr.to_string()
         };
-        mirror_status_server::spawn(Arc::clone(ctx.mirror_status_registry()), status_listen);
+        mirror_status_server::spawn(
+            Arc::clone(ctx.mirror_status_registry()),
+            Arc::clone(&one_off_gate),
+            status_listen,
+        );
     }
 
     let tcp = TcpListener::bind(&listen_addr).await.context(format!(
@@ -922,6 +992,7 @@ async fn bootstrap_public_mirror(
     tables: Option<Vec<String>>,
     event_tables: Vec<String>,
     reject_one_off_query: bool,
+    one_off_gate: Arc<OneOffGate>,
     subscribe_gate: Arc<tokio::sync::Semaphore>,
     coordinator_socket: Option<std::path::PathBuf>,
     cache: Option<CacheContext>,
@@ -1013,7 +1084,10 @@ async fn bootstrap_public_mirror(
             database,
             replica_id,
             module_def.clone(),
-            MirrorPolicy { reject_one_off_query },
+            MirrorPolicy {
+                reject_one_off_query,
+                one_off_gate: Some(Arc::clone(&one_off_gate)),
+            },
         )
         .await
         .context("bootstrap_mirror_database failed")?;
@@ -1022,6 +1096,7 @@ async fn bootstrap_public_mirror(
         Some(t) if !t.is_empty() => t.len() as u32,
         _ => public_user_table_names(&module_def).len() as u32,
     };
+    one_off_gate.register_database(database_identity, mirror_database);
     let status = ctx
         .mirror_status_registry()
         .register(upstream_url, mirror_database, database_identity, tables_total);

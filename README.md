@@ -187,6 +187,10 @@ more `--mirror` targets. Key flags (all require `--public-mirror-v1`):
 | `--mirror-subscribe-concurrency <n>` | Max mirrors that may run initial setup at once (default **1**; production keeps it at 1 — serialized seeding is a stability requirement, not a suggestion, on slower hosts). Slot held for connect + every table seed + local apply; released when that mirror goes `live`. |
 | `--mirror-status-listen-addr <addr>` | Isolated readiness listener (default `127.0.0.1:<main-port+30>`, e.g. `:3100` → `:3130`). |
 | `--reject-one-off-query` | Also reject `OneOffQuery` (allowed by default). `CallReducer` / `CallProcedure` are always rejected. |
+| `--one-off-query-max-load <f64>` | Admit `OneOffQuery` only while the host's 1-minute load average is below this (e.g. `8.0` on 8 cores). Default: no load check. |
+| `--one-off-query-max-concurrent <n>` | `OneOffQuery` executions allowed at once across all databases (default 2); each database also runs at most one at a time. |
+| `--one-off-query-max-scan-rows <n>` | Refuse a `OneOffQuery` whose estimated scan exceeds this many rows (default 500000, `0` = off). |
+| `--one-off-query-per-ip-per-min <n>` | `OneOffQuery` requests per minute per source IP, taken from `X-Real-IP` (default 30, `0` = off). |
 | `--bitcraft-cache` | Embed the relay-cache (this fork). Adds `--cache-bind` and `--cache-mem-ceiling-bytes`. |
 
 Status and per-table seed progress: `GET /v1/mirrors` (main port and the

@@ -2221,6 +2221,7 @@ mod tests {
                 compression,
                 tx_update_full: true,
                 confirmed_reads: false,
+                client_ip: None,
             },
         )
     }
@@ -2247,6 +2248,7 @@ mod tests {
                 compression: ws_v1::Compression::None,
                 tx_update_full: true,
                 confirmed_reads: false,
+                client_ip: None,
             },
         )
     }

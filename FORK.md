@@ -69,7 +69,20 @@ cargo build -p spacetimedb-standalone --release
 
 `--public-mirror-v1` forces in-memory storage. `CallReducer` / `CallProcedure` are
 always rejected. Pass `--reject-one-off-query` to also reject `OneOffQuery`
-(allowed by default). Each `--mirror` is `<upstream-url>/<database-name>`; token
+(allowed by default).
+
+`OneOffQuery` runs on its database's single ingest thread and cannot be
+cancelled, so when it is allowed it goes through an admission gate
+(`crates/core/src/host/one_off_gate.rs`) that never queues — a refused query
+gets an error reply at once: `--one-off-query-per-ip-per-min` (default 30,
+keyed on `X-Real-IP`), `--one-off-query-max-load` (1-minute load average
+ceiling, off unless set), `--one-off-query-max-concurrent` (default 2, and one
+per database), and `--one-off-query-max-scan-rows` (planner estimate, default
+500000). Every request, admitted or refused, is logged as one
+`one_off_query {json}` line (database, source IP, identity, protocol, outcome,
+`queue_ms`, `exec_ms`, rows/bytes, load, query text) and kept in a 2000-entry
+ring served at `GET /v1/one-off-queries` on the loopback status sidecar,
+together with the gate's settings and per-outcome totals. Each `--mirror` is `<upstream-url>/<database-name>`; token
 and `--mirror-table` are shared across all mirrors. Token may also come from
 `--mirror-token`, `BITCRAFT_TOKEN`, `MIRROR_TOKEN`, `RELAY_UPSTREAM_TOKEN`,
 or `MIRROR_TOKEN_FILE`. Use
