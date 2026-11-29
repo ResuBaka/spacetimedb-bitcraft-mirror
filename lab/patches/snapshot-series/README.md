@@ -1,6 +1,6 @@
 # Relay review branches and SpacetimeDB patches
 
-**Relay base:** [bitcraft-mirror-v2 at 6619b8540](https://github.com/ekscrypto/spacetimedb-bitcraft-mirror/commit/6619b85405b49f4a47188d704e647f697aa687a0). **SpacetimeDB base:** [master at cc291d421](https://github.com/clockworklabs/SpacetimeDB/commit/cc291d421b232b355b945ba2f8e107d68a6eac71). These are local branches; nothing has been deployed or published.
+**Relay base:** [bitcraft-mirror-v2 at 6619b8540](https://github.com/ekscrypto/spacetimedb-bitcraft-mirror/commit/6619b85405b49f4a47188d704e647f697aa687a0). **SpacetimeDB base:** [master at cc291d421](https://github.com/clockworklabs/SpacetimeDB/commit/cc291d421b232b355b945ba2f8e107d68a6eac71). Review heads are published on the contributor forks; the combined integration branches remain local. See the [prefilled PR forms](../../pull-requests/README.md) for submission order. Nothing has been deployed.
 
 ## Relay: which branches to submit
 
