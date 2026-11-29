@@ -2,12 +2,12 @@
 
 //! Per-region dense roads grid and snapshot export.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hashbrown::{HashMap, HashSet};
 use parking_lot::RwLock;
-use sha2::{Digest, Sha256};
 
 use super::coords::{
     region_origin, small_corner_supers, small_is_corner, small_to_super, super_center_tile,
@@ -29,6 +29,9 @@ pub struct RoadsRegionGrid {
     pub region: u16,
     pub ready: bool,
     pub generation: u64,
+    /// Identifies this grid instance across re-seeds and process restarts;
+    /// see [`etag`](Self::etag).
+    instance: (u64, u64),
     pub loaded_at_unix_ms: i64,
     pub last_update_unix_ms: i64,
     pub error: String,
@@ -50,6 +53,7 @@ impl RoadsRegionGrid {
             region,
             ready: false,
             generation: 0,
+            instance: next_instance(),
             loaded_at_unix_ms: now,
             last_update_unix_ms: now,
             error: String::new(),
@@ -92,6 +96,16 @@ impl RoadsRegionGrid {
         }
     }
 
+    /// Change token for the map: differs whenever the content may have
+    /// changed. It is not a content hash — hashing the ~288 MB map took
+    /// ~1.5 s per request under the grid's read lock, and the hash almost
+    /// never matched a client's copy anyway. Every content mutation bumps
+    /// `generation`, and a re-seeded or restarted grid gets a new instance
+    /// id, so equal tokens imply equal content (not the converse).
+    pub fn etag(&self) -> String {
+        format!("{:x}-{:x}-{:x}", self.instance.0, self.instance.1, self.generation)
+    }
+
     pub fn snapshot(&self) -> RegionMapSnapshot {
         let origin = region_origin(self.region);
         let terrain_bytes = self.terrain.as_bytes().to_vec();
@@ -99,8 +113,6 @@ impl RoadsRegionGrid {
         let claim_table = self.claim_index.claim_table().to_vec();
         let mut neutral: Vec<u64> = self.join.neutral_claims.iter().copied().collect();
         neutral.sort_unstable();
-
-        let etag = compute_etag(&terrain_bytes, &overlay_bytes, &claim_table);
 
         RegionMapSnapshot {
             region: self.region as u32,
@@ -112,7 +124,7 @@ impl RoadsRegionGrid {
             neutral_claim_ids: neutral,
             terrain: terrain_bytes,
             overlay: overlay_bytes,
-            etag,
+            etag: self.etag(),
         }
     }
 
@@ -262,14 +274,18 @@ pub struct RoadsRegionHandle {
     pub grid: Arc<RwLock<RoadsRegionGrid>>,
 }
 
-fn compute_etag(terrain: &[u8], overlay: &[u8], claim_table: &[u64]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(terrain);
-    hasher.update(overlay);
-    for id in claim_table {
-        hasher.update(id.to_le_bytes());
-    }
-    hex::encode(hasher.finalize())
+/// `(process start time in ns, per-process counter)`: unique per grid
+/// instance, including across restarts.
+fn next_instance() -> (u64, u64) {
+    static BOOT: OnceLock<u64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let boot = *BOOT.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    });
+    (boot, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 fn now_ms() -> i64 {
@@ -301,6 +317,18 @@ mod tests {
         let cell = u32::from_le_bytes(snap.overlay[idx..idx + 4].try_into().unwrap());
         let claim_index = get_claim_index(cell);
         assert_eq!(snap.claim_table[claim_index as usize], 42);
+    }
+
+    #[test]
+    fn etag_changes_with_generation_and_instance() {
+        let mut grid = RoadsRegionGrid::new(1);
+        let before = grid.etag();
+        assert_eq!(before, grid.etag());
+        assert_eq!(before, grid.snapshot().etag);
+        grid.bump_generation();
+        assert_ne!(before, grid.etag());
+        // A re-seeded grid restarts at generation 0 but must not reuse a token.
+        assert_ne!(RoadsRegionGrid::new(1).etag(), RoadsRegionGrid::new(1).etag());
     }
 
     #[test]
