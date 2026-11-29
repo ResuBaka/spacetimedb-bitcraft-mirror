@@ -27,18 +27,19 @@ use spacetimedb_data_structures::map::{
 };
 use spacetimedb_datastore::locking_tx_datastore::state_view::StateView;
 use spacetimedb_durability::TxOffset;
+use spacetimedb_execution::Datastore as _;
 use spacetimedb_expr::expr::CollectViews;
 use spacetimedb_lib::metrics::ExecutionMetrics;
 use spacetimedb_lib::{AlgebraicValue, ConnectionId, Identity, ProductValue};
 use spacetimedb_primitives::{ColId, IndexId, TableId, ViewId};
 use spacetimedb_schema::def::RawModuleDefVersion;
 use spacetimedb_schema::table_name::TableName;
-use spacetimedb_subscription::{JoinEdge, SubscriptionPlan};
+use spacetimedb_subscription::{ExistenceEdge, JoinEdge, SubscriptionPlan};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 /// Clients are uniquely identified by their Identity and ConnectionId.
@@ -136,6 +137,11 @@ impl Plan {
         self.plans.iter().filter_map(|plan| plan.join_edge())
     }
 
+    /// Returns the existence edges for this plan, if any.
+    pub fn existence_edges(&self) -> impl Iterator<Item = &ExistenceEdge> + '_ {
+        self.plans.iter().flat_map(|plan| plan.existence_edges())
+    }
+
     /// The `SQL` text of this subscription.
     pub fn sql(&self) -> &str {
         &self.sql
@@ -212,6 +218,67 @@ impl ClientInfo {
     }
 }
 
+/// Which evaluation loop ran a delta evaluation.
+#[derive(Debug, Clone, Copy)]
+enum EvalLoop {
+    V1,
+    V2,
+}
+
+/// Counters for the incremental (delta) evaluations of one subscribed query.
+///
+/// They live as long as the query has at least one subscriber,
+/// and are updated under the manager's read lock, hence the atomics.
+#[derive(Debug, Default)]
+struct QueryEvalStats {
+    /// Evaluations by the v1 loop (legacy and v1 single subscriptions).
+    v1_evals: AtomicU64,
+    /// Evaluations by the v2 loop.
+    v2_evals: AtomicU64,
+    /// Evaluations that produced at least one row.
+    matched: AtomicU64,
+    /// Rows (inserts and deletes) produced.
+    rows: AtomicU64,
+    /// Time spent in `eval_delta`, in nanoseconds.
+    nanos: AtomicU64,
+}
+
+impl QueryEvalStats {
+    fn record(&self, which: EvalLoop, elapsed: Duration, rows: Option<usize>) {
+        let evals = match which {
+            EvalLoop::V1 => &self.v1_evals,
+            EvalLoop::V2 => &self.v2_evals,
+        };
+        evals.fetch_add(1, Ordering::Relaxed);
+        self.nanos.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        if let Some(rows) = rows {
+            self.matched.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A point-in-time copy of one query's delta-evaluation counters.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QueryEvalSnapshot {
+    pub hash: String,
+    pub sql: String,
+    /// The table whose rows this query returns.
+    pub table: String,
+    pub is_join: bool,
+    /// Legacy plus v1 single-query subscribers.
+    pub v1_subscribers: usize,
+    pub v2_subscribers: usize,
+    pub v1_evals: u64,
+    pub v2_evals: u64,
+    pub matched: u64,
+    pub rows: u64,
+    pub eval_micros: u64,
+    /// Tables for which this query has no pruning route,
+    /// so that every update to them evaluates it.
+    pub unrouted_table_ids: Vec<u32>,
+}
+
 /// For each query that has subscribers, we track a set of legacy subscribers and individual subscriptions.
 #[derive(Debug)]
 struct QueryState {
@@ -222,6 +289,33 @@ struct QueryState {
     subscriptions: HashSet<ClientId>,
     // The set of (client, query_set_id) pairs that are subscribed to this query.
     v2_subscriptions: HashSet<SubscriptionIdV2>,
+    // Delta-evaluation counters, reported by `SubscriptionManager::query_eval_stats`.
+    eval_stats: QueryEvalStats,
+}
+
+/// Could a row with this join key have a join partner in the edge's other table?
+///
+/// True if the other table was written in this transaction,
+/// in which case its own update decides, or if it has a row with this key.
+/// The read is of the state after the transaction,
+/// which for an unwritten table is also the state before it.
+fn may_have_partner(edge: &ExistenceEdge, key: &AlgebraicValue, tx: &DeltaTx, tables: &[DatabaseTableUpdate]) -> bool {
+    tables
+        .iter()
+        .any(|table| table.table_id == edge.other_table && !(table.inserts.is_empty() && table.deletes.is_empty()))
+        // If the index can't be read, for example because it was dropped,
+        // we can't prune, and leave it to the query's evaluation to report.
+        || tx
+            .index_scan_point(edge.other_table, edge.other_index, key)
+            .map_or(true, |mut rows| rows.next().is_some())
+}
+
+/// The number of rows a delta evaluation produced, if it produced any.
+fn matches_rows<E>(result: &Result<Option<UpdatesRelValue<'_>>, E>) -> Option<usize> {
+    match result {
+        Ok(Some(updates)) => Some(updates.inserts.len() + updates.deletes.len()),
+        _ => None,
+    }
 }
 
 impl QueryState {
@@ -231,10 +325,15 @@ impl QueryState {
             legacy_subscribers: HashSet::default(),
             subscriptions: HashSet::default(),
             v2_subscriptions: HashSet::default(),
+            eval_stats: QueryEvalStats::default(),
         }
     }
     fn has_subscribers(&self) -> bool {
         !self.subscriptions.is_empty() || !self.legacy_subscribers.is_empty() || !self.v2_subscriptions.is_empty()
+    }
+
+    fn has_v1_subscribers(&self) -> bool {
+        !self.subscriptions.is_empty() || !self.legacy_subscribers.is_empty()
     }
 
     // This returns all of the clients listening to a query. If a client has multiple subscriptions for this query, it will appear twice.
@@ -438,6 +537,9 @@ impl QueriedTableIndexIds {
 #[derive(Debug, Default)]
 pub struct JoinEdges {
     edges: BTreeMap<JoinEdge, HashMap<AlgebraicValue, HashSet<QueryHash>>>,
+    /// Queries to evaluate for a write to a table only if the written row
+    /// has a join partner in another table. See [`ExistenceEdge`].
+    existence: HashMap<TableId, BTreeMap<ExistenceEdge, HashSet<QueryHash>>>,
 }
 
 impl JoinEdges {
@@ -450,8 +552,38 @@ impl JoinEdges {
             .insert(hash);
     }
 
+    fn insert_existence_query(&mut self, edge: ExistenceEdge, hash: QueryHash) {
+        self.existence
+            .entry(edge.table)
+            .or_default()
+            .entry(edge)
+            .or_default()
+            .insert(hash);
+    }
+
+    /// The existence edges, and their queries, for writes to this table.
+    fn existence_edges_for_table(
+        &self,
+        table_id: TableId,
+    ) -> impl Iterator<Item = (&ExistenceEdge, &HashSet<QueryHash>)> + '_ {
+        self.existence.get(&table_id).into_iter().flatten()
+    }
+
     /// If this query has any join edges, remove them from the map.
     fn remove_query(&mut self, query: &Query) {
+        for edge in query.existence_edges() {
+            if let Some(edges) = self.existence.get_mut(&edge.table)
+                && let Some(hashes) = edges.get_mut(edge)
+            {
+                hashes.remove(&query.hash);
+                if hashes.is_empty() {
+                    edges.remove(edge);
+                    if edges.is_empty() {
+                        self.existence.remove(&edge.table);
+                    }
+                }
+            }
+        }
         for (edge, rhs_val) in query.join_edges() {
             if let Some(values) = self.edges.get_mut(&edge)
                 && let Some(hashes) = values.get_mut(&rhs_val)
@@ -1182,6 +1314,12 @@ impl SubscriptionManager {
                     unrouted.remove(&edge.lhs_table);
                     join_edges.insert_query(edge, value, hash);
                 }
+                // Tables with no better route are routed by join key existence, if possible.
+                for edge in fragment.existence_edges() {
+                    if unrouted.remove(&edge.table) {
+                        join_edges.insert_existence_query(edge.clone(), hash);
+                    }
+                }
                 for id in unrouted {
                     tables.entry(id).or_default().insert(hash);
                 }
@@ -1306,12 +1444,42 @@ impl SubscriptionManager {
     ///
     /// TODO: This logic should be expressed in the execution plan itself,
     /// so that we don't have to preprocess the table update before execution.
+    #[cfg(test)]
     fn queries_for_table_update<'a>(
         &'a self,
         table_update: &'a DatabaseTableUpdate,
         find_rhs_val: impl Fn(&JoinEdge, &ProductValue) -> Option<AlgebraicValue>,
     ) -> impl Iterator<Item = &'a QueryHash> {
+        // Without a way to probe other tables, never prune by existence.
+        self.queries_for_table_update_pruned(table_update, find_rhs_val, |_, _| true)
+    }
+
+    /// Like [`Self::queries_for_table_update`],
+    /// but also prunes join queries whose [`ExistenceEdge`] finds no join partner.
+    ///
+    /// `may_have_partner` must return true if the edge's other table
+    /// has a row with this join key, or was written in this transaction.
+    fn queries_for_table_update_pruned<'a>(
+        &'a self,
+        table_update: &'a DatabaseTableUpdate,
+        find_rhs_val: impl Fn(&JoinEdge, &ProductValue) -> Option<AlgebraicValue>,
+        may_have_partner: impl Fn(&ExistenceEdge, &AlgebraicValue) -> bool,
+    ) -> impl Iterator<Item = &'a QueryHash> {
         let mut queries = HashSet::new();
+        for (edge, hashes) in self.join_edges.existence_edges_for_table(table_update.table_id) {
+            let has_partner = table_update
+                .inserts
+                .iter()
+                .chain(table_update.deletes.iter())
+                .any(|row| match row.elements.get(edge.join_col.idx()) {
+                    Some(key) => may_have_partner(edge, key),
+                    // We can't read the join key, so we can't prune.
+                    None => true,
+                });
+            if has_partner {
+                queries.extend(hashes);
+            }
+        }
         for hash in table_update
             .inserts
             .iter()
@@ -1336,6 +1504,38 @@ impl SubscriptionManager {
         self.search_args
             .queries_for_row(table_id, row)
             .chain(self.join_edges.queries_for_row(table_id, row, find_rhs_val))
+    }
+
+    /// Copy the delta-evaluation counters of every subscribed query.
+    pub fn query_eval_stats(&self) -> Vec<QueryEvalSnapshot> {
+        let mut unrouted: HashMap<QueryHash, Vec<u32>> = HashMap::new();
+        for (table_id, hashes) in &self.tables {
+            for hash in hashes {
+                unrouted.entry(*hash).or_default().push(table_id.0);
+            }
+        }
+        self.queries
+            .iter()
+            .map(|(hash, qstate)| {
+                let stats = &qstate.eval_stats;
+                let mut unrouted_table_ids = unrouted.remove(hash).unwrap_or_default();
+                unrouted_table_ids.sort_unstable();
+                QueryEvalSnapshot {
+                    hash: format!("{:x}", spacetimedb_sats::u256::from(*hash)),
+                    sql: qstate.query.sql.clone(),
+                    table: qstate.query.subscribed_table_name().to_string(),
+                    is_join: qstate.query.plans_fragments().any(|plan| plan.is_join()),
+                    v1_subscribers: qstate.legacy_subscribers.len() + qstate.subscriptions.len(),
+                    v2_subscribers: qstate.v2_subscriptions.len(),
+                    v1_evals: stats.v1_evals.load(Ordering::Relaxed),
+                    v2_evals: stats.v2_evals.load(Ordering::Relaxed),
+                    matched: stats.matched.load(Ordering::Relaxed),
+                    rows: stats.rows.load(Ordering::Relaxed),
+                    eval_micros: stats.nanos.load(Ordering::Relaxed) / 1_000,
+                    unrouted_table_ids,
+                }
+            })
+            .collect()
     }
 
     /// Returns the index ids that are used in subscription queries
@@ -1466,7 +1666,11 @@ impl SubscriptionManager {
             .iter()
             .filter(|table| !table.inserts.is_empty() || !table.deletes.is_empty())
             .flat_map(|table_update| {
-                self.queries_for_table_update(table_update, |edge, row| find_rhs_val(edge, row, tx))
+                self.queries_for_table_update_pruned(
+                    table_update,
+                    |edge, row| find_rhs_val(edge, row, tx),
+                    |edge, key| may_have_partner(edge, key, tx, tables),
+                )
             })
             // deduplicate queries by their hash
             .filter({
@@ -1485,7 +1689,11 @@ impl SubscriptionManager {
             })
             .fold(FoldState::default(), |mut acc, (qstate, plan, _hash)| {
                 let table_name = plan.subscribed_table_name().clone();
-                match eval_delta(tx, &mut acc.metrics, plan) {
+                let started = Instant::now();
+                let result = eval_delta(tx, &mut acc.metrics, plan);
+                let rows = matches_rows(&result);
+                qstate.eval_stats.record(EvalLoop::V2, started.elapsed(), rows);
+                match result {
                     Err(err) => {
                         tracing::error!(
                             message = "Query errored during tx update",
@@ -1570,7 +1778,11 @@ impl SubscriptionManager {
             .iter()
             .filter(|table| !table.inserts.is_empty() || !table.deletes.is_empty())
             .flat_map(|table_update| {
-                self.queries_for_table_update(table_update, |edge, row| find_rhs_val(edge, row, tx))
+                self.queries_for_table_update_pruned(
+                    table_update,
+                    |edge, row| find_rhs_val(edge, row, tx),
+                    |edge, key| may_have_partner(edge, key, tx, tables),
+                )
             })
             // deduplicate queries by their hash
             .filter({
@@ -1578,6 +1790,10 @@ impl SubscriptionManager {
                 // (HashSet::insert returns true for novel elements)
                 move |&hash| seen.insert(hash)
             })
+            // Ignore queries that only have v2 subscriptions.
+            // The v2 loop evaluates those; evaluating them here too
+            // would compute rows that no v1 client receives.
+            .filter(|&hash| self.queries[hash].has_v1_subscribers())
             .flat_map(|hash| {
                 let qstate = &self.queries[hash];
                 qstate
@@ -1642,7 +1858,11 @@ impl SubscriptionManager {
 
                 let clients_for_query = qstate.all_v1_clients();
 
-                match eval_delta(tx, &mut acc.metrics, plan) {
+                let started = Instant::now();
+                let result = eval_delta(tx, &mut acc.metrics, plan);
+                let rows = matches_rows(&result);
+                qstate.eval_stats.record(EvalLoop::V1, started.elapsed(), rows);
+                match result {
                     Err(err) => {
                         tracing::error!(
                             message = "Query errored during tx update",
@@ -3261,6 +3481,44 @@ mod tests {
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn test_query_eval_stats_snapshot() -> ResultTest<()> {
+        let db = TestDB::durable()?;
+        let table_id = create_table(&db, "T")?;
+        let unrouted = compile_plan(&db, "select * from T")?;
+        let routed = compile_plan(&db, "select * from T where a = 1")?;
+
+        let client = Arc::new(client(0, &db));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _rt = runtime.enter();
+
+        let mut subscriptions = SubscriptionManager::for_test_without_metrics();
+        subscriptions.add_subscription_multi(client.clone(), vec![unrouted.clone()], ws_v1::QueryId::new(1))?;
+        subscriptions.add_subscription_multi(client.clone(), vec![routed.clone()], ws_v1::QueryId::new(2))?;
+
+        let stats = &subscriptions.queries[&unrouted.hash()].eval_stats;
+        stats.record(super::EvalLoop::V1, Duration::from_micros(5), None);
+        stats.record(super::EvalLoop::V2, Duration::from_micros(7), Some(3));
+
+        let snapshot = subscriptions.query_eval_stats();
+        assert_eq!(snapshot.len(), 2);
+        let by_sql = |sql: &str| snapshot.iter().find(|q| q.sql == sql).unwrap();
+
+        let q = by_sql("select * from T");
+        assert_eq!(q.unrouted_table_ids, vec![table_id.0]);
+        assert_eq!((q.v1_subscribers, q.v2_subscribers), (1, 0));
+        assert_eq!(
+            (q.v1_evals, q.v2_evals, q.matched, q.rows, q.eval_micros),
+            (1, 1, 1, 3, 12)
+        );
+        assert!(!q.is_join);
+
+        let q = by_sql("select * from T where a = 1");
+        assert!(q.unrouted_table_ids.is_empty());
+        assert_eq!((q.v1_evals, q.v2_evals, q.matched, q.rows), (0, 0, 0, 0));
+        Ok(())
     }
 
     #[test]

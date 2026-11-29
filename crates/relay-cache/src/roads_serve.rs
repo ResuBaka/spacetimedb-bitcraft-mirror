@@ -179,12 +179,13 @@ async fn roads_region_map(State(fleet): State<Fleet>, Path(region): Path<u32>, h
     if !grid.ready {
         return protobuf_response(StatusCode::ACCEPTED, Vec::new());
     }
-    let snap = grid.snapshot();
+    // Compare before copying: the snapshot clones the whole map.
     if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if inm == snap.etag {
+        if inm == grid.etag() {
             return StatusCode::NOT_MODIFIED.into_response();
         }
     }
+    let snap = grid.snapshot();
     let msg = roads_pb::RegionMapSnapshot {
         region: snap.region,
         generation: snap.generation,

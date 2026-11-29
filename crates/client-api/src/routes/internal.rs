@@ -1,4 +1,4 @@
-use crate::NodeDelegate;
+use crate::{ControlStateDelegate, NodeDelegate};
 
 #[cfg(not(target_env = "msvc"))]
 mod jemalloc_profiling {
@@ -153,10 +153,105 @@ mod jemalloc_profiling {
     }
 }
 
+/// Per-query subscription evaluation counters, for finding the queries
+/// that cost the most to keep up to date.
+mod subscription_stats {
+    use axum::extract::{Path, Query, State};
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use http::{HeaderMap, StatusCode};
+    use serde::{Deserialize, Serialize};
+
+    use crate::routes::database::find_module_and_database;
+    use crate::util::NameOrIdentity;
+    use crate::{ControlStateDelegate, NodeDelegate};
+
+    #[derive(Deserialize)]
+    pub struct QueriesParams {
+        name_or_identity: NameOrIdentity,
+    }
+
+    #[derive(Deserialize)]
+    pub struct QueriesQuery {
+        /// `evals` (default), `time`, `misses` or `rows`.
+        sort: Option<String>,
+        /// How many queries to list; defaults to 50.
+        limit: Option<usize>,
+    }
+
+    #[derive(Default, Serialize)]
+    struct Totals {
+        queries: usize,
+        unrouted_queries: usize,
+        v1_evals: u64,
+        v2_evals: u64,
+        /// v1-loop evaluations of queries that have no v1 subscriber.
+        v1_evals_without_v1_subscribers: u64,
+        matched: u64,
+        rows: u64,
+        eval_micros: u64,
+    }
+
+    /// `GET /internal/subscriptions/:name_or_identity/queries`
+    ///
+    /// The response contains other clients' SQL text,
+    /// so requests that arrived through a reverse proxy are refused.
+    pub async fn queries<S>(
+        State(worker_ctx): State<S>,
+        Path(QueriesParams { name_or_identity }): Path<QueriesParams>,
+        Query(QueriesQuery { sort, limit }): Query<QueriesQuery>,
+        headers: HeaderMap,
+    ) -> axum::response::Result<impl IntoResponse>
+    where
+        S: ControlStateDelegate + NodeDelegate,
+    {
+        if headers.contains_key("x-forwarded-for") || headers.contains_key("x-real-ip") {
+            return Err(StatusCode::NOT_FOUND.into());
+        }
+
+        let (module, _) = find_module_and_database(&worker_ctx, name_or_identity).await?;
+        let mut queries = module.subscriptions().query_eval_stats();
+
+        let mut totals = Totals {
+            queries: queries.len(),
+            ..Totals::default()
+        };
+        for q in &queries {
+            totals.unrouted_queries += usize::from(!q.unrouted_table_ids.is_empty());
+            totals.v1_evals += q.v1_evals;
+            totals.v2_evals += q.v2_evals;
+            if q.v1_subscribers == 0 {
+                totals.v1_evals_without_v1_subscribers += q.v1_evals;
+            }
+            totals.matched += q.matched;
+            totals.rows += q.rows;
+            totals.eval_micros += q.eval_micros;
+        }
+
+        match sort.as_deref() {
+            Some("time") => queries.sort_unstable_by_key(|q| std::cmp::Reverse(q.eval_micros)),
+            Some("misses") => {
+                queries.sort_unstable_by_key(|q| std::cmp::Reverse((q.v1_evals + q.v2_evals).saturating_sub(q.matched)))
+            }
+            Some("rows") => queries.sort_unstable_by_key(|q| std::cmp::Reverse(q.rows)),
+            _ => queries.sort_unstable_by_key(|q| std::cmp::Reverse(q.v1_evals + q.v2_evals)),
+        }
+        queries.truncate(limit.unwrap_or(50));
+
+        Ok(Json(serde_json::json!({ "totals": totals, "queries": queries })))
+    }
+}
+
 // The internal router is for things that are not meant to be exposed to the public API.
 pub fn router<S>() -> axum::Router<S>
 where
-    S: NodeDelegate + Clone + 'static,
+    S: NodeDelegate + ControlStateDelegate + Clone + 'static,
 {
-    axum::Router::new().nest("/heap", jemalloc_profiling::jemalloc_router())
+    use axum::routing::get;
+    axum::Router::new()
+        .nest("/heap", jemalloc_profiling::jemalloc_router())
+        .route(
+            "/subscriptions/:name_or_identity/queries",
+            get(subscription_stats::queries::<S>),
+        )
 }
