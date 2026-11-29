@@ -1,0 +1,55 @@
+diff --git i/crates/table/src/table_index/btree_index.rs w/crates/table/src/table_index/btree_index.rs
+index b5c84542d9e1760638dc66ef121570504eac2875..b6324752789beadbd7667904dba7365f8536d966 100644
+--- i/crates/table/src/table_index/btree_index.rs
++++ w/crates/table/src/table_index/btree_index.rs
+@@ -117,6 +117,25 @@ impl<K: Ord + KeySize> Index for BTreeIndex<K> {
+ }
+ 
+ impl<K: KeySize + Ord> BTreeIndex<K> {
++    /// Remove the pointer and, when it was the last one, its key in one tree search.
++    pub(super) fn delete_copy_key(&mut self, key: K, ptr: RowPointer) -> bool
++    where
++        K: Copy,
++    {
++        let std::collections::btree_map::Entry::Occupied(mut entry) = self.map.entry(key) else {
++            return false;
++        };
++        let (deleted, empty) = entry.get_mut().delete(ptr);
++        if empty {
++            entry.remove();
++        }
++        if deleted {
++            self.num_rows -= 1;
++            self.num_key_bytes.sub_from_key_bytes(&key);
++        }
++        deleted
++    }
++
+     /// See [`Index::delete`].
+     ///
+     /// This version has relaxed bounds
+diff --git i/crates/table/src/table_index/mod.rs w/crates/table/src/table_index/mod.rs
+index 54c33b86372871661fb51240ae377bf7ef853dff..21e921aa4d468df218d266287eff8514cac5102a 100644
+--- i/crates/table/src/table_index/mod.rs
++++ w/crates/table/src/table_index/mod.rs
+@@ -1525,9 +1525,9 @@ impl TypedIndex {
+             (BTreeI8(i), I8(k)) => i.delete(k, ptr),
+             (BTreeU16(i), U16(k)) => i.delete(k, ptr),
+             (BTreeI16(i), I16(k)) => i.delete(k, ptr),
+-            (BTreeU32(i), U32(k)) => i.delete(k, ptr),
++            (BTreeU32(i), U32(k)) => i.delete_copy_key(*k, ptr),
+             (BTreeI32(i), I32(k)) => i.delete(k, ptr),
+-            (BTreeU64(i), U64(k)) => i.delete(k, ptr),
++            (BTreeU64(i), U64(k)) => i.delete_copy_key(*k, ptr),
+             (BTreeI64(i), I64(k)) => i.delete(k, ptr),
+             (BTreeU128(i), U128(k)) => i.delete(k, ptr),
+             (BTreeI128(i), I128(k)) => i.delete(k, ptr),
+@@ -1539,7 +1539,7 @@ impl TypedIndex {
+             (BTreeAV(i), AV(k)) => i.delete(k.borrow(), ptr),
+             (BTreeBytesKey8(i), BytesKey8B(k)) => i.delete(k, ptr),
+             (BTreeBytesKey16(i), BytesKey16(k)) => i.delete(k, ptr),
+-            (BTreeBytesKey32(i), BytesKey32(k)) => i.delete(k, ptr),
++            (BTreeBytesKey32(i), BytesKey32(k)) => i.delete_copy_key(*k, ptr),
+             (BTreeBytesKey64(i), BytesKey64(k)) => i.delete(k, ptr),
+             (BTreeBytesKey128(i), BytesKey128(k)) => i.delete(k, ptr),
+             (HashBool(i), Bool(k)) => i.delete(k, ptr),

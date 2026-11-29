@@ -1,0 +1,1071 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ResuBaka <resubaka@gmail.com>
+Date: Sun, 29 Nov 2026 15:54:15 +0100
+Subject: [PATCH 3/3] subscriptions: send fixed-width snapshots as pages are
+ packed
+
+For eligible v2/v3 scans, enqueue a single ordered response at the visible offset. Offer packed chunks without blocking; if the queue fills, finish packing the remainder and release the transaction. Keep large uncompressed packed responses segmented rather than copying a second full message.
+
+diff --git a/crates/client-api/src/routes/subscribe.rs b/crates/client-api/src/routes/subscribe.rs
+index 462bace2d2f05da2ddb30211430bf35c3d9a714c..c28c9b0a7c90666dba62cd8713af4279c225733a 100644
+--- a/crates/client-api/src/routes/subscribe.rs
++++ b/crates/client-api/src/routes/subscribe.rs
+@@ -1,3 +1,5 @@
++mod snapshot;
++
+ use std::fmt::Display;
+ use std::future::Future;
+ use std::num::NonZeroUsize;
+@@ -13,11 +15,11 @@ use axum::extract::{Path, Query, State};
+ use axum::response::IntoResponse;
+ use axum::Extension;
+ use axum_extra::TypedHeader;
+-use bytes::Bytes;
++use bytes::{Bytes, BytesMut};
+ use bytestring::ByteString;
+ use crossbeam_queue::ArrayQueue;
+ use derive_more::From;
+-use futures::{pin_mut, Sink, SinkExt, Stream, StreamExt};
++use futures::{pin_mut, FutureExt, Sink, SinkExt, Stream, StreamExt};
+ use http::{HeaderValue, StatusCode};
+ use prometheus::{Histogram, IntGauge};
+ use scopeguard::defer;
+@@ -1309,7 +1311,7 @@ async fn ws_send_loop_inner<T, U, Encoder>(
+     mut ws: impl Sink<WsMessage, Error: Display> + Unpin,
+     mut messages: impl Receiver<T>,
+     mut unordered: mpsc::UnboundedReceiver<UnorderedWsMessage>,
+-    encoder: impl FnOnce(mpsc::UnboundedReceiver<U>, mpsc::UnboundedSender<Frame>) -> Encoder,
++    encoder: impl FnOnce(mpsc::UnboundedReceiver<U>, mpsc::UnboundedSender<FrameSource>) -> Encoder,
+ ) where
+     T: Into<U>,
+     U: From<MessageExecutionError>,
+@@ -1325,12 +1327,15 @@ async fn ws_send_loop_inner<T, U, Encoder>(
+     // This allows clients with slow connections to respond to `Ping`s, and
+     // avoid timing out, while receiving large messages.
+     //
+-    // The default frame size is 4KiB, hence we write in batches of 32KiB.
++    // A batch holds up to 32 KiB normally, or 256 KiB for large payloads.
+     const FRAME_BATCH_SIZE: usize = 8;
+-    let mut frames_batch = Vec::with_capacity(FRAME_BATCH_SIZE);
+     const MESSAGE_BATCH_SIZE: usize = ClientConnectionReceiver::DEFAULT_RECV_MANY_LIMIT;
+     let mut message_batch = Vec::new();
+     let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
++    // Queue messages, not thousands of individual frames. Only the socket task
++    // advances each iterator, so a slow sink does not run the fragmenter ahead.
++    let frames = futures::stream::poll_fn(move |cx| frames_rx.poll_recv(cx)).flat_map(FrameSource::frames);
++    pin_mut!(frames);
+ 
+     let (encode_tx, encode_rx) = mpsc::unbounded_channel();
+     // Spawn the encode task.
+@@ -1371,7 +1376,7 @@ async fn ws_send_loop_inner<T, U, Encoder>(
+                         // bit set. Ensures the client won't receive partial
+                         // messages before we shut down.
+                         log::trace!("draining outgoing frames");
+-                        while let Ok(frame) = frames_rx.try_recv() {
++                        while let Some(Some(Ok(frame))) = frames.next().now_or_never() {
+                             let eof = frame.header().is_final;
+                             if let Err(e) = ws.feed(WsMessage::Frame(frame)).await {
+                                 state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
+@@ -1435,15 +1440,22 @@ async fn ws_send_loop_inner<T, U, Encoder>(
+             // which side initiated the close handshake.
+             // Unsure if `tungstenite` will support us here, i.e. allows to keep
+             // sending when the other side initiated the close.
+-            n = frames_rx.recv_many(&mut frames_batch, FRAME_BATCH_SIZE), if !closed => {
+-                log::trace!("sending batch of {n} frames");
+-                for frame in frames_batch.drain(..n) {
++            Some(first) = frames.next(), if !closed => {
++                let mut next = Some(first);
++                for _ in 0..FRAME_BATCH_SIZE {
++                    let Some(frame) = next.take().or_else(|| frames.next().now_or_never().flatten()) else { break };
++                    let Ok(frame) = frame else {
++                        state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
++                        break 'outer;
++                    };
+                     if let Err(e) = ws.feed(WsMessage::Frame(frame)).await {
+                         state.record_disconnect(ClientDisconnectCause::WebsocketSendError);
+                         log::warn!("error sending frame: {e:#}");
+                         break 'outer;
+                     }
+                 }
++                // Iterating within one large message does not poll the mpsc receiver.
++                tokio::task::consume_budget().await;
+             },
+ 
+             // Take on more work.
+@@ -1515,6 +1527,7 @@ fn v2_outbound_message(message: OutboundWsMessage) -> Option<V2OutboundMessage>
+ 
+     let num_rows = message.num_rows();
+     match message {
++        OutboundMessage::Snapshot(_) => unreachable!("handled as a frame source"),
+         OutboundMessage::V2(message) => Some(V2OutboundMessage { message, num_rows }),
+         OutboundMessage::V1(message) => {
+             log::error!("dropping v1 message on v2 connection: {:?}", message);
+@@ -1617,7 +1630,7 @@ async fn ws_encode_task(
+     metrics: SendMetrics,
+     config: ClientConfig,
+     mut messages: mpsc::UnboundedReceiver<OutboundWsMessage>,
+-    outgoing_frames: mpsc::UnboundedSender<Frame>,
++    outgoing_frames: mpsc::UnboundedSender<FrameSource>,
+     bsatn_rlb_pool: BsatnRowListBuilderPool,
+ ) {
+     let mut encoder = WsEncoder {
+@@ -1652,7 +1665,7 @@ struct WsEncoder<'a> {
+     config: ClientConfig,
+     buffers: SerializeBufferPool,
+     metrics: &'a SendMetrics,
+-    outgoing_frames: &'a mpsc::UnboundedSender<Frame>,
++    outgoing_frames: &'a mpsc::UnboundedSender<FrameSource>,
+     bsatn_rlb_pool: &'a BsatnRowListBuilderPool,
+     binary_server_messages: Vec<ws_v2::ServerMessage>,
+ }
+@@ -1663,7 +1676,7 @@ impl WsEncoder<'_> {
+     async fn encode_batch(
+         &mut self,
+         message_batch: &mut Vec<OutboundWsMessage>,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         match self.config.version {
+             WsVersion::V1 => self.encode_v1_batch(message_batch).await,
+             WsVersion::V2 => self.encode_v2_batch(message_batch).await,
+@@ -1678,7 +1691,7 @@ impl WsEncoder<'_> {
+     async fn encode_v1_batch(
+         &mut self,
+         message_batch: &mut Vec<OutboundWsMessage>,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         for message in message_batch.drain(..) {
+             match message {
+                 OutboundWsMessage::Error(message) => {
+@@ -1687,7 +1700,7 @@ impl WsEncoder<'_> {
+                 OutboundWsMessage::Message(message) => {
+                     let num_rows = message.num_rows();
+                     match message {
+-                        OutboundMessage::V2(_) => {
++                        OutboundMessage::V2(_) | OutboundMessage::Snapshot(_) => {
+                             log::error!("dropping v2 message on v1 connection");
+                             continue;
+                         }
+@@ -1708,7 +1721,7 @@ impl WsEncoder<'_> {
+     async fn encode_v2_batch(
+         &mut self,
+         message_batch: &mut Vec<OutboundWsMessage>,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         self.encode_binary_batch(message_batch, BinaryPayloadMode::Single).await
+     }
+ 
+@@ -1720,7 +1733,7 @@ impl WsEncoder<'_> {
+     async fn encode_v3_batch(
+         &mut self,
+         message_batch: &mut Vec<OutboundWsMessage>,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         self.encode_binary_batch(message_batch, BinaryPayloadMode::Coalesced)
+             .await
+     }
+@@ -1737,7 +1750,7 @@ impl WsEncoder<'_> {
+         &mut self,
+         message_batch: &mut Vec<OutboundWsMessage>,
+         mode: BinaryPayloadMode,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         self.binary_server_messages.clear();
+         self.binary_server_messages.reserve(match mode {
+             BinaryPayloadMode::Single => 1,
+@@ -1747,6 +1760,16 @@ impl WsEncoder<'_> {
+         let mut total_bytes = 0;
+ 
+         for message in message_batch.drain(..) {
++            if let OutboundWsMessage::Message(OutboundMessage::Snapshot(snapshot)) = message {
++                self.flush_binary_payload(&mut total_rows, &mut total_bytes).await?;
++                self.metrics.report(EncodedPayloadMetrics {
++                    timing: Duration::ZERO, // Already wire-encoded by the scanning producer.
++                    encoded_len: snapshot.encoded_len,
++                    num_rows: Some(snapshot.rows),
++                });
++                self.outgoing_frames.send(FrameSource::Scanning(snapshot))?;
++                continue;
++            }
+             // Drop messages that are not valid for a binary websocket
+             // connection. The conversion logs the protocol mismatch.
+             let Some(v2_message) = v2_outbound_message(message) else {
+@@ -1803,10 +1826,37 @@ impl WsEncoder<'_> {
+         &mut self,
+         total_rows: &mut Option<usize>,
+         total_bytes: &mut usize,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         if self.binary_server_messages.is_empty() {
+             return Ok(());
+         }
++        if *total_bytes >= LARGE_FRAME_THRESHOLD - 1
++            && self.config.compression == ws_v1::Compression::None
++            && matches!(
++                self.binary_server_messages.as_slice(),
++                [ws_v2::ServerMessage::SubscribeApplied(_)]
++            )
++        {
++            // One complete snapshot (also valid as a standalone v3 payload).
++            // Its length and all rows are known before handing it to the socket.
++            let message = self.binary_server_messages.pop().unwrap();
++            let encoded_len = *total_bytes + 1;
++            let pool = self.bsatn_rlb_pool.clone();
++            let (timing, frames) = spawn_rayon(move || {
++                let start = Instant::now();
++                let frames = snapshot::encode(message, &pool, encoded_len);
++                (start.elapsed(), frames)
++            })
++            .await;
++            self.metrics.report(EncodedPayloadMetrics {
++                timing,
++                encoded_len,
++                num_rows: total_rows.take(),
++            });
++            self.outgoing_frames.send(FrameSource::Packed(frames))?;
++            *total_bytes = 0;
++            return Ok(());
++        }
+         let is_large = is_large_payload(*total_bytes);
+         self.encode_and_forward_binary_messages(total_rows.take(), is_large)
+             .await?;
+@@ -1823,7 +1873,7 @@ impl WsEncoder<'_> {
+         &mut self,
+         num_rows: Option<usize>,
+         message: impl ToProtocol<Encoded = SwitchedServerMessage> + Send + 'static,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         let config = self.config;
+         let bsatn_rlb_pool = self.bsatn_rlb_pool;
+         self.encode_and_forward_message(|buf| ws_encode_message(config, buf, message, true, bsatn_rlb_pool, num_rows))
+@@ -1840,7 +1890,7 @@ impl WsEncoder<'_> {
+         &mut self,
+         num_rows: Option<usize>,
+         is_large: bool,
+-    ) -> Result<(), mpsc::error::SendError<Frame>> {
++    ) -> Result<(), mpsc::error::SendError<FrameSource>> {
+         let buf = self.buffers.get();
+         // `spawn_rayon` requires a `'static` closure, so the message Vec cannot
+         // be borrowed from `self`. Move it into the closure and return the
+@@ -1865,14 +1915,13 @@ impl WsEncoder<'_> {
+ 
+     /// Encode one websocket payload using a reusable serialization buffer,
+     /// forward its frames, then retain the buffer for later reuse.
+-    async fn encode_and_forward_message<Encode, Fut, Frames>(
++    async fn encode_and_forward_message<Encode, Fut>(
+         &mut self,
+         encode: Encode,
+-    ) -> Result<(), mpsc::error::SendError<Frame>>
++    ) -> Result<(), mpsc::error::SendError<FrameSource>>
+     where
+         Encode: FnOnce(SerializeBuffer) -> Fut,
+-        Fut: Future<Output = (EncodedPayloadMetrics, InUseSerializeBuffer, Frames)>,
+-        Frames: IntoIterator<Item = Frame>,
++        Fut: Future<Output = (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments)>,
+     {
+         let buf = self.buffers.get();
+         let in_use = ws_forward_frames(self.metrics, self.outgoing_frames, encode(buf).await)?;
+@@ -1885,16 +1934,12 @@ impl WsEncoder<'_> {
+ /// frames to the websocket send task.
+ fn ws_forward_frames(
+     metrics: &SendMetrics,
+-    outgoing_frames: &mpsc::UnboundedSender<Frame>,
+-    encoded: (
+-        EncodedPayloadMetrics,
+-        InUseSerializeBuffer,
+-        impl IntoIterator<Item = Frame>,
+-    ),
+-) -> Result<InUseSerializeBuffer, mpsc::error::SendError<Frame>> {
++    outgoing_frames: &mpsc::UnboundedSender<FrameSource>,
++    encoded: (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments),
++) -> Result<InUseSerializeBuffer, mpsc::error::SendError<FrameSource>> {
+     let (stats, in_use, frames) = encoded;
+     metrics.report(stats);
+-    frames.into_iter().try_for_each(|frame| outgoing_frames.send(frame))?;
++    outgoing_frames.send(FrameSource::Packed(frames))?;
+     Ok(in_use)
+ }
+ 
+@@ -1938,7 +1983,7 @@ async fn ws_encode_message(
+     is_large_message: bool,
+     bsatn_rlb_pool: &BsatnRowListBuilderPool,
+     num_rows: Option<usize>,
+-) -> (EncodedPayloadMetrics, InUseSerializeBuffer, impl Iterator<Item = Frame>) {
++) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
+     let bsatn_rlb_pool = bsatn_rlb_pool.clone();
+     // Serialization/compression can dominate large subscription or query
+     // responses, so large payloads are offloaded to Rayon.
+@@ -1979,11 +2024,7 @@ fn ws_encode_binary_frames(
+     in_use: InUseSerializeBuffer,
+     data: Bytes,
+     num_rows: Option<usize>,
+-) -> (
+-    EncodedPayloadMetrics,
+-    InUseSerializeBuffer,
+-    impl Iterator<Item = Frame> + use<>,
+-) {
++) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
+     ws_encode_frames(timing, in_use, data.len(), data, Data::Binary, num_rows)
+ }
+ 
+@@ -1995,36 +2036,101 @@ fn ws_encode_frames(
+     data: Bytes,
+     ty: Data,
+     num_rows: Option<usize>,
+-) -> (
+-    EncodedPayloadMetrics,
+-    InUseSerializeBuffer,
+-    impl Iterator<Item = Frame> + use<>,
+-) {
++) -> (EncodedPayloadMetrics, InUseSerializeBuffer, Fragments) {
+     let metrics = EncodedPayloadMetrics {
+         timing,
+         encoded_len,
+         num_rows,
+     };
+-    let frames = fragment(data, ty, 4096);
+-    (metrics, in_use, frames)
++    (metrics, in_use, fragment(data, ty, 4096))
+ }
+ 
+-/// Split payload `data` of type `ty` into `fragment_size`d [`Frame`]s,
+-/// according to the rules laid out in [RFC6455], Section 5.4.
+-///
+-/// [RFC6455]: https://datatracker.ietf.org/doc/html/rfc6455#section-5.4
+-fn fragment(data: Bytes, ty: Data, fragment_size: usize) -> impl Iterator<Item = Frame> {
+-    let len = data.len();
++#[derive(Debug)]
++enum FrameSource {
++    Packed(Fragments),
++    Scanning(Box<spacetimedb::subscription::scan_snapshot::ScanSnapshot>),
++}
+ 
+-    (0..len).step_by(fragment_size).enumerate().map(move |(i, start)| {
+-        let end = (start + fragment_size).min(len);
+-        let chunk = data.slice(start..end);
++impl FrameSource {
++    fn frames(self) -> impl Stream<Item = Result<Frame, ()>> {
++        use futures::future::Either;
++        match self {
++            Self::Packed(frames) => Either::Left(futures::stream::iter(frames.map(Ok))),
++            Self::Scanning(mut snapshot) => Either::Right(stream! {
++                let mut remaining = snapshot.encoded_len;
++                let mut opcode = Data::Binary;
++                while remaining != 0 {
++                    let Ok(Some(mut chunk)) = snapshot.next_chunk().await else {
++                        yield Err(());
++                        return;
++                    };
++                    if chunk.is_empty() || chunk.len() > remaining
++                        || (chunk.len() != remaining && !chunk.len().is_multiple_of(LARGE_FRAME_SIZE)) {
++                        yield Err(());
++                        return;
++                    }
++                    while !chunk.is_empty() {
++                        let payload = chunk.split_to(chunk.len().min(LARGE_FRAME_SIZE));
++                        remaining -= payload.len();
++                        yield Ok(Frame::message(payload, OpCode::Data(opcode), remaining == 0));
++                        opcode = Data::Continue;
++                    }
++                }
++            }),
++        }
++    }
++}
+ 
+-        let opcode = OpCode::Data(if i == 0 { ty } else { Data::Continue });
+-        let is_final = end == len;
++const LARGE_FRAME_THRESHOLD: usize = 1024 * 1024;
++const LARGE_FRAME_SIZE: usize = 32 * 1024;
+ 
+-        Frame::message(chunk, opcode, is_final)
+-    })
++#[derive(Debug)]
++struct Fragments {
++    current: Bytes,
++    following: std::vec::IntoIter<Bytes>,
++    remaining: usize,
++    opcode: Data,
++    frame_size: usize,
++}
++
++fn fragment(data: Bytes, ty: Data, frame_size: usize) -> Fragments {
++    Fragments {
++        remaining: data.len(),
++        current: data,
++        following: Default::default(),
++        opcode: ty,
++        frame_size,
++    }
++}
++
++impl Iterator for Fragments {
++    type Item = Frame;
++
++    fn next(&mut self) -> Option<Frame> {
++        if self.remaining == 0 {
++            return None;
++        }
++        if self.current.is_empty() {
++            self.current = self.following.next().expect("nonempty payload segment");
++        }
++        let len = self.frame_size.min(self.remaining);
++        let payload = if self.current.len() >= len {
++            self.current.split_to(len)
++        } else {
++            // Only a frame crossing a metadata/row-buffer boundary needs a copy.
++            let mut buf = BytesMut::with_capacity(len);
++            buf.extend_from_slice(&self.current);
++            while buf.len() < len {
++                self.current = self.following.next().expect("nonempty payload segment");
++                let take = self.current.len().min(len - buf.len());
++                buf.extend_from_slice(&self.current.split_to(take));
++            }
++            buf.freeze()
++        };
++        self.remaining -= len;
++        let op = std::mem::replace(&mut self.opcode, Data::Continue);
++        Some(Frame::message(payload, OpCode::Data(op), self.remaining == 0))
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -2808,13 +2914,11 @@ mod tests {
+             Bytes(Bytes),
+         }
+ 
+-        async fn encoder(mut rx: mpsc::UnboundedReceiver<OutgoingBytes>, tx: mpsc::UnboundedSender<Frame>) {
++        async fn encoder(mut rx: mpsc::UnboundedReceiver<OutgoingBytes>, tx: mpsc::UnboundedSender<FrameSource>) {
+             while let Some(data) = rx.recv().await {
+                 if let OutgoingBytes::Bytes(data) = data {
+                     let frames = fragment(data, Data::Binary, 4096);
+-                    for frame in frames {
+-                        tx.send(frame).unwrap();
+-                    }
++                    tx.send(FrameSource::Packed(frames)).unwrap();
+                 }
+             }
+         }
+diff --git a/crates/client-api/src/routes/subscribe/snapshot.rs b/crates/client-api/src/routes/subscribe/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..de8cb2305fb0edd1b8975dbb735dc2f18789172d
+--- /dev/null
++++ b/crates/client-api/src/routes/subscribe/snapshot.rs
+@@ -0,0 +1,142 @@
++//! Encode snapshot metadata with the normal BSATN encoder, keeping large
++//! packed row buffers as separate segments of the same websocket message.
++use super::{fragment, Data, Fragments, LARGE_FRAME_SIZE};
++use bytes::{Bytes, BytesMut};
++use spacetimedb::client::consume_each_list::ConsumeEachBuffer;
++use spacetimedb::subscription::row_list_builder_pool::BsatnRowListBuilderPool;
++use spacetimedb_client_api_messages::websocket::{common::SERVER_MSG_COMPRESSION_TAG_NONE, v2};
++use spacetimedb_lib::{bsatn, buffer::BufWriter};
++
++pub(super) fn encode(message: v2::ServerMessage, pool: &BsatnRowListBuilderPool, encoded_len: usize) -> Fragments {
++    let mut writer = SnapshotWriter {
++        metadata: BytesMut::new(),
++        parts: Vec::new(),
++        pool,
++    };
++    writer.put_u8(SERVER_MSG_COMPRESSION_TAG_NONE);
++    bsatn::to_writer(&mut writer, &message).expect("preflight measured a valid BSATN snapshot");
++    message.consume_each_list(&mut |buf| pool.try_put(buf));
++    writer.finish_metadata();
++
++    let mut parts = writer.parts.into_iter();
++    let mut frames = fragment(parts.next().unwrap(), Data::Binary, LARGE_FRAME_SIZE);
++    frames.following = parts;
++    frames.remaining = encoded_len;
++    frames
++}
++
++struct SnapshotWriter<'a> {
++    metadata: BytesMut,
++    parts: Vec<Bytes>,
++    pool: &'a BsatnRowListBuilderPool,
++}
++
++impl SnapshotWriter<'_> {
++    fn finish_metadata(&mut self) {
++        if !self.metadata.is_empty() {
++            self.parts.push(std::mem::take(&mut self.metadata).freeze());
++        }
++    }
++}
++
++impl BufWriter for SnapshotWriter<'_> {
++    fn put_slice(&mut self, data: &[u8]) {
++        self.metadata.extend_from_slice(data);
++    }
++
++    fn put_len_prefixed_bytes(&mut self, len: u32, data: &Bytes) {
++        self.put_u32(len);
++        if data.len() < LARGE_FRAME_SIZE {
++            self.put_slice(data);
++        } else {
++            self.finish_metadata();
++            self.parts.push(Bytes::from_owner(RowBuffer {
++                data: data.clone(),
++                pool: self.pool.clone(),
++            }));
++        }
++    }
++}
++
++// Frames can outlive both the encoder and its connection. Recycle the original
++// allocation only after the last frame/slice releases it, including on disconnect.
++struct RowBuffer {
++    data: Bytes,
++    pool: BsatnRowListBuilderPool,
++}
++
++impl AsRef<[u8]> for RowBuffer {
++    fn as_ref(&self) -> &[u8] {
++        &self.data
++    }
++}
++
++impl Drop for RowBuffer {
++    fn drop(&mut self) {
++        self.pool.try_put(std::mem::take(&mut self.data));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use spacetimedb_client_api_messages::websocket::common::RowSizeHint;
++
++    fn snapshot(tables: Vec<v2::SingleTableRows>) -> v2::ServerMessage {
++        v2::ServerMessage::SubscribeApplied(v2::SubscribeApplied {
++            request_id: 37,
++            query_set_id: v2::QuerySetId::new(14),
++            rows: v2::QueryRows { tables: tables.into() },
++        })
++    }
++
++    fn table(name: &'static str, hint: RowSizeHint, bytes: Bytes) -> v2::SingleTableRows {
++        v2::SingleTableRows {
++            table: name.into(),
++            rows: v2::BsatnRowList::new(hint, bytes),
++        }
++    }
++
++    #[test]
++    fn packed_snapshot_has_identical_frame_boundaries_flags_and_bytes() {
++        let pool = BsatnRowListBuilderPool::new();
++        for extra in [0, 1, LARGE_FRAME_SIZE - 1] {
++            let data: Bytes = (0..3 * LARGE_FRAME_SIZE + extra).map(|n| n as u8).collect();
++            let message = snapshot(vec![
++                table("empty", RowSizeHint::default(), Bytes::new()),
++                table("fixed", RowSizeHint::FixedSize(1), data.clone()),
++                table("variable", RowSizeHint::RowOffsets([0, 17].into()), data),
++                table("small", RowSizeHint::FixedSize(3), Bytes::from_static(b"end")),
++            ]);
++            let mut expected = vec![SERVER_MSG_COMPRESSION_TAG_NONE];
++            bsatn::to_writer(&mut expected, &message).unwrap();
++            let mut frames = encode(message, &pool, expected.len());
++            for reference in fragment(expected.into(), Data::Binary, LARGE_FRAME_SIZE) {
++                let actual = frames.next().unwrap();
++                assert_eq!(actual.header(), reference.header());
++                assert_eq!(actual.payload(), reference.payload());
++            }
++            assert!(frames.next().is_none());
++        }
++    }
++
++    #[test]
++    fn interior_frame_borrows_original_rows_and_disconnect_recycles_them() {
++        let pool = BsatnRowListBuilderPool::new();
++        let rows = Bytes::from(vec![17; LARGE_FRAME_SIZE * 4]);
++        let start = rows.as_ptr() as usize;
++        let end = start + rows.len();
++        let message = snapshot(vec![table("fixed", RowSizeHint::FixedSize(1), rows)]);
++        let len = 1 + bsatn::to_len(&message).unwrap();
++        let mut frames = encode(message, &pool, len);
++        drop(frames.next().unwrap()); // Mixed metadata and initial rows.
++        let in_flight = frames.next().unwrap();
++        let pointer = in_flight.payload().as_ptr() as usize;
++        assert!((start..end).contains(&pointer));
++        assert!(pointer + in_flight.payload().len() <= end);
++        drop(frames); // The connection closed while still holding an interior frame.
++        assert_eq!(pool.returned_count(), 0);
++        drop(in_flight);
++        assert_eq!(pool.returned_count(), 1);
++    }
++}
+diff --git a/crates/core/src/client/client_connection.rs b/crates/core/src/client/client_connection.rs
+index 38f1b16cac655f8167de6f73442d16a9e9d8ce2c..be4b86c0e998f0b47595303bfd6877db7338dd51 100644
+--- a/crates/core/src/client/client_connection.rs
++++ b/crates/core/src/client/client_connection.rs
+@@ -440,7 +440,11 @@ impl ClientConnectionSender {
+         debug_assert!(
+             matches!(
+                 (&self.config.version, &message),
+-                (WsVersion::V1, OutboundMessage::V1(_)) | (WsVersion::V2 | WsVersion::V3, OutboundMessage::V2(_))
++                (WsVersion::V1, OutboundMessage::V1(_))
++                    | (
++                        WsVersion::V2 | WsVersion::V3,
++                        OutboundMessage::V2(_) | OutboundMessage::Snapshot(_)
++                    )
+             ),
+             "attempted to send message variant that does not match client websocket version"
+         );
+diff --git a/crates/core/src/client/messages.rs b/crates/core/src/client/messages.rs
+index 6999a3cd0da17b07ec0de77920c2b2020b08dc8e..b66770cf6a9f149debcdf8b5c1ade78b93f0a5d4 100644
+--- a/crates/core/src/client/messages.rs
++++ b/crates/core/src/client/messages.rs
+@@ -300,12 +300,14 @@ impl ToProtocol for SerializableMessage {
+ pub enum OutboundMessage {
+     V1(SerializableMessage),
+     V2(ws_v2::ServerMessage),
++    Snapshot(Box<crate::subscription::scan_snapshot::ScanSnapshot>),
+ }
+ 
+ impl OutboundMessage {
+     pub fn num_rows(&self) -> Option<usize> {
+         match self {
+             Self::V1(message) => message.num_rows(),
++            Self::Snapshot(stream) => Some(stream.rows),
+             Self::V2(message) => v2_message_num_rows(message),
+         }
+     }
+@@ -313,6 +315,7 @@ impl OutboundMessage {
+     pub fn workload(&self) -> Option<WorkloadType> {
+         match self {
+             Self::V1(message) => message.workload(),
++            Self::Snapshot(_) => Some(WorkloadType::Subscribe),
+             Self::V2(message) => match message {
+                 ws_v2::ServerMessage::InitialConnection(_) => None,
+                 ws_v2::ServerMessage::SubscribeApplied(_) => Some(WorkloadType::Subscribe),
+diff --git a/crates/core/src/subscription/mod.rs b/crates/core/src/subscription/mod.rs
+index 92f76ab320f4065d6735a10c8a53985b38198173..d72c5392a394534c15628864f813eb020c7507a2 100644
+--- a/crates/core/src/subscription/mod.rs
++++ b/crates/core/src/subscription/mod.rs
+@@ -24,6 +24,7 @@ pub mod module_subscription_actor;
+ pub mod module_subscription_manager;
+ pub mod query;
+ pub mod row_list_builder_pool;
++pub mod scan_snapshot;
+ #[allow(clippy::module_inception)] // it's right this isn't ideal :/
+ pub mod subscription;
+ pub mod tx;
+diff --git a/crates/core/src/subscription/module_subscription_actor.rs b/crates/core/src/subscription/module_subscription_actor.rs
+index f3f19f575fbaae08889e2539cd6b894862086ba9..76fa751bc506140b79e14f72501dad3394987787 100644
+--- a/crates/core/src/subscription/module_subscription_actor.rs
++++ b/crates/core/src/subscription/module_subscription_actor.rs
+@@ -44,6 +44,7 @@ use spacetimedb_physical_plan::plan::ProjectPlan;
+ use spacetimedb_query::estimation::{check_row_limit, estimate_rows_scanned};
+ use spacetimedb_schema::def::RawModuleDefVersion;
+ use spacetimedb_table::static_assert_size;
++use std::ops::ControlFlow;
+ use std::{
+     ops::Range,
+     sync::{
+@@ -1498,7 +1499,10 @@ impl ModuleSubscriptions {
+             tx_offset,
+             metrics,
+             trapped,
+-        } = self.subscribe_query_sets(instance, &sender, auth, &sets)?;
++        } = match self.subscribe_query_sets(instance, &sender, auth, &sets, Some(request_id))? {
++            ControlFlow::Continue(sets) => sets,
++            ControlFlow::Break((metrics, trapped)) => return Ok((Some(metrics), trapped)),
++        };
+         let outcome = outcomes.into_iter().next().expect("one outcome for the set");
+ 
+         let rows = match outcome {
+@@ -1555,7 +1559,10 @@ impl ModuleSubscriptions {
+             tx_offset,
+             metrics,
+             trapped,
+-        } = self.subscribe_query_sets(instance, &sender, auth, &sets)?;
++        } = self
++            .subscribe_query_sets(instance, &sender, auth, &sets, None)?
++            .continue_value()
++            .expect("batch responses are always buffered");
+ 
+         let results = sets
+             .iter()
+@@ -1590,7 +1597,8 @@ impl ModuleSubscriptions {
+         sender: &Arc<ClientConnectionSender>,
+         auth: AuthCtx,
+         sets: &[ws_v2::SubscribeSet],
+-    ) -> Result<SubscribedQuerySets<impl FnOnce(TxId)>, DBError> {
++        single_request_id: Option<u32>,
++    ) -> Result<ControlFlow<(ExecutionMetrics, bool), SubscribedQuerySets<impl FnOnce(TxId)>>, DBError> {
+         let subscription_metrics = &self.metrics.subscribe;
+ 
+         let num_queries: usize = sets.iter().map(|set| set.query_strings.len()).sum();
+@@ -1670,13 +1678,13 @@ impl ModuleSubscriptions {
+             // No update can concern a set which is not registered,
+             // so the caller's response needs no transaction to order it.
+             // The mutable transaction is committed when `mut_tx` is dropped.
+-            return Ok(SubscribedQuerySets {
++            return Ok(ControlFlow::Continue(SubscribedQuerySets {
+                 outcomes,
+                 tx: None,
+                 tx_offset: None,
+                 metrics: ExecutionMetrics::default(),
+                 trapped: false,
+-            });
++            }));
+         }
+ 
+         let mut_tx = ScopeGuard::<MutTxId, _>::into_inner(mut_tx);
+@@ -1697,6 +1705,23 @@ impl ModuleSubscriptions {
+                 continue;
+             }
+ 
++            // A batch has its own envelope, even if it contains just one set.
++            if let Some(request_id) = single_request_id
++                && let Some((metrics, qm)) = super::scan_snapshot::try_stream(
++                    &self.relational_db.database_identity(),
++                    &tx,
++                    queries,
++                    request_id,
++                    sets[index].query_set_id,
++                    sender,
++                    &self.broadcast_queue,
++                )
++            {
++                tx.metrics.merge(metrics);
++                record_query_metrics(&self.relational_db.database_identity(), vec![qm]);
++                subscription_metrics.num_queries_evaluated.inc();
++                return Ok(ControlFlow::Break((metrics, trapped)));
++            }
+             let Ok((update, metrics)) = self.evaluate_queries(sender.clone(), queries, &tx, TableUpdateType::Subscribe)
+             else {
+                 self.remove_failed_subscription(subscription_metrics, sender.id, failed_subscription)?;
+@@ -1719,13 +1744,13 @@ impl ModuleSubscriptions {
+             outcomes[index] = ws_v2::SubscribeSetOutcome::Applied(rows);
+         }
+ 
+-        Ok(SubscribedQuerySets {
++        Ok(ControlFlow::Continue(SubscribedQuerySets {
+             outcomes,
+             tx: Some(tx),
+             tx_offset: Some(tx_offset),
+             metrics: total_metrics,
+             trapped,
+-        })
++        }))
+     }
+ 
+     fn add_multi_subscription_inner<I: WasmInstance>(
+diff --git a/crates/core/src/subscription/module_subscription_manager.rs b/crates/core/src/subscription/module_subscription_manager.rs
+index e30ac0bebe279683663cea7a3ec80c215a26be70..b073f1297601f249b525ec53170d8c0e7516c6ab 100644
+--- a/crates/core/src/subscription/module_subscription_manager.rs
++++ b/crates/core/src/subscription/module_subscription_manager.rs
+@@ -1795,12 +1795,20 @@ impl BroadcastQueue {
+         tx_offset: Option<TransactionOffset>,
+         message: impl Into<ws_v2::ServerMessage>,
+     ) -> Result<(), BroadcastError> {
+-        self.0.send(SendWorkerMessage::SendMessage {
++        self.send_outbound(recipient, tx_offset, OutboundMessage::V2(message.into()))
++    }
++
++    pub(super) fn send_outbound(
++        &self,
++        recipient: Arc<ClientConnectionSender>,
++        tx_offset: Option<TransactionOffset>,
++        message: OutboundMessage,
++    ) -> Result<(), BroadcastError> {
++        self.send(SendWorkerMessage::SendMessage {
+             recipient,
+             tx_offset,
+-            message: OutboundMessage::V2(message.into()),
+-        })?;
+-        Ok(())
++            message,
++        })
+     }
+ 
+     pub fn send_client_message_v1(
+diff --git a/crates/core/src/subscription/scan_snapshot.rs b/crates/core/src/subscription/scan_snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..21a386382c421ebe6ba961aa0bcb62db9d7e3a63
+--- /dev/null
++++ b/crates/core/src/subscription/scan_snapshot.rs
+@@ -0,0 +1,267 @@
++//! Stream one known-length initial row list without ever waiting for a socket
++//! under a database read lock.
++use super::metrics::{get_query_metrics, QueryMetrics};
++use super::module_subscription_manager::{from_tx_offset, BroadcastQueue, Plan};
++use crate::client::{messages::OutboundMessage, ClientConnectionSender, Protocol, WsVersion};
++use bytes::{Bytes, BytesMut};
++use itertools::Itertools;
++use spacetimedb_client_api_messages::websocket::{common, v2};
++use spacetimedb_datastore::locking_tx_datastore::TxId;
++use spacetimedb_execution::pipelined::{PipelinedExecutor, PipelinedProject, PipelinedScan};
++use spacetimedb_lib::{bsatn, metrics::ExecutionMetrics};
++use spacetimedb_sats::raw_identifier::RawIdentifier;
++use std::{sync::Arc, time::Instant};
++use tokio::sync::{mpsc, oneshot, Semaphore, SemaphorePermit};
++
++const MIB: usize = 1024 * 1024;
++const CHUNK: usize = 256 * 1024; // Multiple of the large websocket frame size.
++const QUEUE_CHUNKS: usize = 4;
++// Reserve for the worst case before publishing anything. Other subscriptions
++// can still use the ordinary packed response when streaming admission is full.
++static IN_FLIGHT_MIB: Semaphore = Semaphore::const_new(512);
++
++#[derive(Debug)]
++pub struct ScanSnapshot {
++    pub rows: usize,
++    pub encoded_len: usize,
++    chunks: mpsc::Receiver<Bytes>,
++    remainder: Option<oneshot::Receiver<Vec<Bytes>>>,
++    tail: std::vec::IntoIter<Bytes>,
++    _reservation: SemaphorePermit<'static>,
++}
++
++impl ScanSnapshot {
++    /// A missing remainder means the producer stopped before completing this
++    /// message. The socket task must terminate rather than send another message.
++    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, oneshot::error::RecvError> {
++        if let Some(remainder) = &mut self.remainder {
++            if let Some(chunk) = self.chunks.recv().await {
++                return Ok(Some(chunk));
++            }
++            self.tail = remainder.await?.into_iter();
++            self.remainder = None;
++        }
++        Ok(self.tail.next())
++    }
++}
++
++pub(super) fn try_stream(
++    database: &spacetimedb_lib::Identity,
++    tx: &TxId,
++    queries: &[Arc<Plan>],
++    request_id: u32,
++    query_set_id: v2::QuerySetId,
++    sender: &Arc<ClientConnectionSender>,
++    queue: &BroadcastQueue,
++) -> Option<(ExecutionMetrics, QueryMetrics)> {
++    if !matches!(sender.config.version, WsVersion::V2 | WsVersion::V3)
++        || !matches!(sender.config.protocol, Protocol::Binary)
++        || sender.config.compression != common::Compression::None
++    {
++        return None;
++    }
++    let [plan] = queries else { return None };
++    let fragment = plan.plans_fragments().exactly_one().ok()?;
++    let PipelinedProject::None(PipelinedExecutor::TableScan(PipelinedScan {
++        table,
++        limit: None,
++        delta: None,
++    })) = fragment.base_plan()
++    else {
++        return None;
++    };
++    if fragment.is_view() || plan.returns_event_table() || *table != plan.subscribed_table_id() {
++        return None;
++    }
++    let table = tx.snapshot_table(*table)?;
++    let (width, pages) = table.fixed_bsatn_pages()?;
++    let rows = usize::try_from(table.num_rows()).ok()?;
++    let data_len = rows.checked_mul(usize::from(width))?;
++    if !(MIB..=256 * MIB).contains(&data_len) {
++        return None;
++    }
++
++    let start = Instant::now();
++    let mut pending = snapshot_header(
++        request_id,
++        query_set_id,
++        plan.subscribed_table_name().clone(),
++        width,
++        data_len as u32,
++    )?;
++    let encoded_len = pending.len() + data_len;
++    let reservation = IN_FLIGHT_MIB.try_acquire_many(encoded_len.div_ceil(MIB) as u32).ok()?;
++    let (chunks, rx) = mpsc::channel(QUEUE_CHUNKS);
++    let (finish, remainder) = oneshot::channel();
++    let stream = ScanSnapshot {
++        rows,
++        encoded_len,
++        chunks: rx,
++        remainder: Some(remainder),
++        tail: Default::default(),
++        _reservation: reservation,
++    };
++    // Same FIFO and visible offset as the ordinary initial update; confirmed
++    // readers still go through the connection's durability barrier.
++    let _ = queue.send_outbound(
++        sender.clone(),
++        Some(from_tx_offset(tx.visible_offset())),
++        OutboundMessage::Snapshot(Box::new(stream)),
++    );
++
++    let mut output = ChunkOutput {
++        chunks,
++        tail: Vec::new(),
++    };
++    let mut scanned = 0;
++    let mut crossing_page = Vec::new();
++    for page in pages {
++        if finish.is_closed() {
++            break;
++        }
++        let page_len = page.encoded_len();
++        scanned += page_len;
++        let space = CHUNK - pending.len();
++        if page_len < space {
++            page.append_to(&mut pending);
++        } else {
++            // A table page is smaller than CHUNK. Copy only pages crossing a
++            // chunk boundary, so queued Bytes own exact-sized allocations.
++            crossing_page.clear();
++            page.append_to(&mut crossing_page);
++            let (first, rest) = crossing_page.split_at(space);
++            pending.extend_from_slice(first);
++            output.push(pending.split().freeze());
++            pending.reserve(CHUNK.min(data_len - scanned + rest.len()));
++            pending.extend_from_slice(rest);
++        }
++    }
++    if !finish.is_closed() {
++        assert_eq!(scanned, data_len, "snapshot row count changed during read transaction");
++        if !pending.is_empty() {
++            output.push(pending.freeze());
++        }
++        if !output.tail.is_empty() {
++            crate::worker_metrics::WORKER_METRICS
++                .subscription_snapshot_fallbacks
++                .with_label_values(database)
++                .inc();
++        }
++        let _ = finish.send(output.tail);
++    }
++    let metrics = ExecutionMetrics {
++        rows_scanned: 2 * (scanned / usize::from(width)),
++        bytes_scanned: scanned,
++        bytes_sent_to_clients: scanned,
++        ..Default::default()
++    };
++    let qm = get_query_metrics(
++        plan.subscribed_table_name().clone(),
++        fragment.scan_metrics(),
++        metrics.rows_scanned as u64,
++        start.elapsed().as_micros() as u64,
++    );
++    Some((metrics, qm))
++}
++
++fn snapshot_header(
++    request_id: u32,
++    query_set_id: v2::QuerySetId,
++    table: spacetimedb_schema::table_name::TableName,
++    width: u16,
++    data_len: u32,
++) -> Option<BytesMut> {
++    let message = v2::ServerMessage::SubscribeApplied(v2::SubscribeApplied {
++        request_id,
++        query_set_id,
++        rows: v2::QueryRows {
++            tables: Box::new([v2::SingleTableRows {
++                table: RawIdentifier::new(&*table),
++                rows: v2::BsatnRowList::new(common::RowSizeHint::FixedSize(width), Bytes::new()),
++            }]),
++        },
++    });
++    let mut pending = BytesMut::with_capacity(CHUNK);
++    pending.extend_from_slice(&[common::SERVER_MSG_COMPRESSION_TAG_NONE]);
++    bsatn::to_writer(&mut pending, &message).ok()?;
++    // The final field is the length-prefixed row blob. Only its length
++    // changes from the canonical empty-list header.
++    let prefix_len = pending.len();
++    if prefix_len >= CHUNK {
++        return None;
++    }
++    pending[prefix_len - 4..].copy_from_slice(&data_len.to_le_bytes());
++    Some(pending)
++}
++
++struct ChunkOutput {
++    chunks: mpsc::Sender<Bytes>,
++    tail: Vec<Bytes>,
++}
++
++impl ChunkOutput {
++    fn push(&mut self, chunk: Bytes) {
++        if !self.tail.is_empty() {
++            self.tail.push(chunk);
++        } else if let Err(mpsc::error::TrySendError::Full(chunk)) = self.chunks.try_send(chunk) {
++            // Switch exactly once. Do not retry, block, or rescan the table.
++            self.tail.push(chunk);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn streamed_header_and_rows_match_canonical_subscribe_applied() {
++        let table = spacetimedb_schema::table_name::TableName::for_test("map.locations");
++        let query = v2::QuerySetId::new(9);
++        let data = Bytes::from_static(b"abcd");
++        let message = v2::ServerMessage::SubscribeApplied(v2::SubscribeApplied {
++            request_id: 42,
++            query_set_id: query,
++            rows: v2::QueryRows {
++                tables: Box::new([v2::SingleTableRows {
++                    table: RawIdentifier::new(&*table),
++                    rows: v2::BsatnRowList::new(common::RowSizeHint::FixedSize(2), data.clone()),
++                }]),
++            },
++        });
++        let mut expected = vec![common::SERVER_MSG_COMPRESSION_TAG_NONE];
++        bsatn::to_writer(&mut expected, &message).unwrap();
++        let mut actual = snapshot_header(42, query, table, 2, data.len() as u32).unwrap();
++        actual.extend_from_slice(&data);
++        assert_eq!(&actual[..], expected);
++    }
++
++    #[tokio::test]
++    async fn queue_saturation_buffers_once_even_if_receiver_catches_up() {
++        let (tx, chunks) = mpsc::channel(1);
++        let (finish, remainder) = oneshot::channel();
++        let mut output = ChunkOutput {
++            chunks: tx,
++            tail: vec![],
++        };
++        let mut input = ScanSnapshot {
++            rows: 0,
++            encoded_len: 3,
++            chunks,
++            remainder: Some(remainder),
++            tail: Default::default(),
++            _reservation: IN_FLIGHT_MIB.try_acquire().unwrap(),
++        };
++        output.push(Bytes::from_static(b"a"));
++        output.push(Bytes::from_static(b"b"));
++        assert_eq!(input.next_chunk().await.unwrap().unwrap(), &b"a"[..]);
++        output.push(Bytes::from_static(b"c"));
++        assert_eq!(output.tail.len(), 2);
++        drop(output.chunks);
++        finish.send(output.tail).unwrap();
++        for expected in [b"b", b"c"] {
++            assert_eq!(input.next_chunk().await.unwrap().unwrap(), &expected[..]);
++        }
++        assert!(input.next_chunk().await.unwrap().is_none());
++    }
++}
+diff --git a/crates/core/src/worker_metrics/mod.rs b/crates/core/src/worker_metrics/mod.rs
+index f61c9f8ba19d743547290e4e56d392089a9c682b..0c1bbb58992eb217ce95d20ec0b523f40f570287 100644
+--- a/crates/core/src/worker_metrics/mod.rs
++++ b/crates/core/src/worker_metrics/mod.rs
+@@ -744,6 +744,11 @@ metrics_group!(
+         #[buckets(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100)]
+         pub module_create_instance_time_seconds: HistogramVec,
+ 
++        #[name = spacetime_subscription_snapshot_fallbacks_total]
++        #[help = "Streaming initial snapshots that buffered their remainder after the chunk queue filled"]
++        #[labels(db: Identity)]
++        pub subscription_snapshot_fallbacks: IntCounterVec,
++
+         #[name = spacetime_subscription_rows_examined]
+         #[help = "Distribution of rows examined per subscription query"]
+         #[labels(db: Identity, scan_type: str, table: str, unindexed_columns: str)]

@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ResuBaka <resubaka@gmail.com>
+Date: Sun, 29 Nov 2026 15:54:16 +0100
+Subject: [PATCH 2/2] experiment: compress scan chunks as one checksummed Zstd
+ frame
+
+Use the existing negotiated Zstd wire format. Compression runs after handoff from the scanner. This is the timing prototype: the existing outer-encode metric does not account for incremental compression or compressed byte length.
+
+diff --git a/crates/client-api/src/routes/subscribe.rs b/crates/client-api/src/routes/subscribe.rs
+index c28c9b0a7c90666dba62cd8713af4279c225733a..5c1dd44c4c7f159d5cad566ecced152b2555f295 100644
+--- a/crates/client-api/src/routes/subscribe.rs
++++ b/crates/client-api/src/routes/subscribe.rs
+@@ -2059,6 +2059,37 @@ impl FrameSource {
+             Self::Scanning(mut snapshot) => Either::Right(stream! {
+                 let mut remaining = snapshot.encoded_len;
+                 let mut opcode = Data::Binary;
++                if snapshot.zstd {
++                    use bytes::BufMut;
++                    use std::io::Write;
++                    use spacetimedb::subscription::scan_snapshot::zstd;
++                    use spacetimedb_client_api_messages::websocket::common::SERVER_MSG_COMPRESSION_TAG_ZSTD;
++                    let mut pending = BytesMut::with_capacity(256 * 1024);
++                    pending.extend_from_slice(&[SERVER_MSG_COMPRESSION_TAG_ZSTD]);
++                    let mut encoder = zstd::stream::write::Encoder::new(pending.writer(), -2).unwrap();
++                    encoder.include_checksum(true).unwrap();
++                    let mut first = true;
++                    while remaining != 0 {
++                        let Ok(Some(chunk)) = snapshot.next_chunk().await else { yield Err(()); return };
++                        if chunk.is_empty() || chunk.len() > remaining { yield Err(()); return }
++                        remaining -= chunk.len();
++                        encoder.write_all(&chunk[usize::from(first)..]).unwrap(); // skip uncompressed tag once
++                        first = false;
++                        let output = encoder.get_mut().get_mut();
++                        while output.len() > LARGE_FRAME_SIZE {
++                            let payload = output.split_to(LARGE_FRAME_SIZE).freeze();
++                            yield Ok(Frame::message(payload, OpCode::Data(opcode), false));
++                            opcode = Data::Continue;
++                        }
++                    }
++                    let mut output = encoder.finish().unwrap().into_inner();
++                    while !output.is_empty() {
++                        let payload = output.split_to(output.len().min(LARGE_FRAME_SIZE)).freeze();
++                        yield Ok(Frame::message(payload, OpCode::Data(opcode), output.is_empty()));
++                        opcode = Data::Continue;
++                    }
++                    return;
++                }
+                 while remaining != 0 {
+                     let Ok(Some(mut chunk)) = snapshot.next_chunk().await else {
+                         yield Err(());
+diff --git a/crates/core/src/subscription/scan_snapshot.rs b/crates/core/src/subscription/scan_snapshot.rs
+index 21a386382c421ebe6ba961aa0bcb62db9d7e3a63..d060b79c12ede1b488345036668caa0e58ab357e 100644
+--- a/crates/core/src/subscription/scan_snapshot.rs
++++ b/crates/core/src/subscription/scan_snapshot.rs
+@@ -13,6 +13,8 @@ use spacetimedb_sats::raw_identifier::RawIdentifier;
+ use std::{sync::Arc, time::Instant};
+ use tokio::sync::{mpsc, oneshot, Semaphore, SemaphorePermit};
+ 
++pub use zstd;
++
+ const MIB: usize = 1024 * 1024;
+ const CHUNK: usize = 256 * 1024; // Multiple of the large websocket frame size.
+ const QUEUE_CHUNKS: usize = 4;
+@@ -24,6 +26,7 @@ static IN_FLIGHT_MIB: Semaphore = Semaphore::const_new(512);
+ pub struct ScanSnapshot {
+     pub rows: usize,
+     pub encoded_len: usize,
++    pub zstd: bool,
+     chunks: mpsc::Receiver<Bytes>,
+     remainder: Option<oneshot::Receiver<Vec<Bytes>>>,
+     tail: std::vec::IntoIter<Bytes>,
+@@ -56,7 +59,7 @@ pub(super) fn try_stream(
+ ) -> Option<(ExecutionMetrics, QueryMetrics)> {
+     if !matches!(sender.config.version, WsVersion::V2 | WsVersion::V3)
+         || !matches!(sender.config.protocol, Protocol::Binary)
+-        || sender.config.compression != common::Compression::None
++        || !matches!(sender.config.compression, common::Compression::None | common::Compression::Zstd)
+     {
+         return None;
+     }
+@@ -94,6 +97,7 @@ pub(super) fn try_stream(
+     let (chunks, rx) = mpsc::channel(QUEUE_CHUNKS);
+     let (finish, remainder) = oneshot::channel();
+     let stream = ScanSnapshot {
++        zstd: sender.config.compression == common::Compression::Zstd,
+         rows,
+         encoded_len,
+         chunks: rx,
+@@ -247,6 +251,7 @@ mod tests {
+         let mut input = ScanSnapshot {
+             rows: 0,
+             encoded_len: 3,
++            zstd: false,
+             chunks,
+             remainder: Some(remainder),
+             tail: Default::default(),

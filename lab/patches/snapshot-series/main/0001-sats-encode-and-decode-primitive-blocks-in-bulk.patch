@@ -1,0 +1,1493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ResuBaka <resubaka@gmail.com>
+Date: Sun, 29 Nov 2026 15:54:15 +0100
+Subject: [PATCH 1/3] sats: encode and decode primitive blocks in bulk
+
+Use fixed-width wire operations for numeric slices and groups of primitive fields. Keep the generic path for unsupported layouts. Exercise scalar wire compatibility, unaligned input, invalid values and short reads.
+
+diff --git a/crates/bindings-macro/src/sats.rs b/crates/bindings-macro/src/sats.rs
+index 140bb36f945276eb82fee1750618ed6aecb93fca..b805c1d3e93a0c6a4af766d1786dbf99a31800e4 100644
+--- a/crates/bindings-macro/src/sats.rs
++++ b/crates/bindings-macro/src/sats.rs
+@@ -286,46 +286,113 @@ fn add_type_bounds(generics: &mut syn::Generics, trait_bound: &TokenStream) {
+     }
+ }
+ 
+-/// Returns the list of types if syntactically we see that the `ty`
+-/// is `#[repr(C)]` of only primitives.
+-///
+-/// We later assert semantically in generated code that the list of types
+-/// actually are primitives.
+-/// We'll also check that `ty` is paddingless.
+-fn extract_repr_c_primitive<'a>(ty: &'a SatsType) -> Option<Vec<&'a syn::Ident>> {
+-    // Ensure we have a `#[repr(C)]` struct.
+-    if !ty.is_repr_c {
+-        return None;
+-    }
+-    let SatsTypeData::Product(fields) = &ty.data else {
+-        return None;
+-    };
+-
+-    // Ensure every field is a primitive and collect the idents.
+-    const PRIM_TY: &[sym::Symbol] = &[
+-        sym::u8,
+-        sym::i8,
+-        sym::u16,
+-        sym::i16,
+-        sym::u32,
+-        sym::i32,
+-        sym::u64,
+-        sym::i64,
+-        sym::u128,
+-        sym::i128,
+-        sym::f32,
+-        sym::f64,
++/// Only scalars for which every bit pattern is a valid value.
++fn wire_scalar<'a>(field: &SatsField<'a>) -> Option<(&'a syn::Ident, usize)> {
++    const SCALARS: &[(sym::Symbol, usize)] = &[
++        (sym::u8, 1),
++        (sym::i8, 1),
++        (sym::u16, 2),
++        (sym::i16, 2),
++        (sym::u32, 4),
++        (sym::i32, 4),
++        (sym::f32, 4),
++        (sym::u64, 8),
++        (sym::i64, 8),
++        (sym::f64, 8),
++        (sym::u128, 16),
++        (sym::i128, 16),
+     ];
+-    let mut field_tys = Vec::with_capacity(fields.len());
+-    for field in fields {
+-        if let syn::Type::Path(ty) = &field.ty {
+-            let ident = ty.path.get_ident().filter(|ident| PRIM_TY.iter().any(|p| ident == p))?;
+-            field_tys.push(ident);
+-        } else {
+-            return None;
+-        }
++    let syn::Type::Path(path) = field.ty else { return None };
++    if path.qself.is_some() {
++        return None;
+     }
+-    Some(field_tys)
++    let ident = path.path.get_ident()?;
++    let (_, width) = SCALARS.iter().find(|(symbol, _)| ident == symbol)?;
++    Some((ident, *width))
++}
++
++fn scalar_check(scalars: &[&syn::Ident]) -> TokenStream {
++    quote! { true #(&& ::core::any::TypeId::of::<#scalars>() == ::core::any::TypeId::of::<::core::primitive::#scalars>())* }
++}
++
++const MAX_SCALAR_BLOCK: usize = 128;
++
++/// A complete product small enough for one stack-resident wire block.
++fn scalar_row(ty: &SatsType, fields: &[SatsField<'_>]) -> Option<(usize, TokenStream)> {
++    if !ty.generics.params.is_empty() || fields.is_empty() {
++        return None;
++    }
++    let scalars = fields.iter().map(wire_scalar).collect::<Option<Vec<_>>>()?;
++    let (types, widths): (Vec<_>, Vec<_>) = scalars.into_iter().unzip();
++    let width = widths.iter().sum();
++    (width <= MAX_SCALAR_BLOCK).then(|| (width, scalar_check(&types)))
++}
++
++/// Coalesce consecutive scalar fields into one checked span or one write. This
++/// doesn't depend on Rust layout. The type checks fold away for concrete types
++/// and keep the ordinary field codec if an identifier shadows a primitive.
++fn bsatn_product_fields(ty: &SatsType, fields: &[SatsField<'_>], reading: bool) -> TokenStream {
++    let krate = &ty.krate;
++    let names: Vec<_> = fields.iter().map(|f| f.ident.unwrap()).collect();
++    let slots: Vec<_> = (0..fields.len()).map(|i| quote::format_ident!("__field_{i}")).collect();
++    let mut body = TokenStream::new();
++    let mut i = 0;
++    while i < fields.len() {
++        let mut scalars = Vec::new();
++        let mut width = 0usize;
++        if ty.generics.params.is_empty() {
++            for (ident, n) in fields[i..].iter().map_while(wire_scalar) {
++                if width + n > MAX_SCALAR_BLOCK {
++                    break;
++                }
++                scalars.push(ident);
++                width += n;
++            }
++        }
++        if scalars.len() < 2 {
++            let (slot, name) = (&slots[i], names[i]);
++            body.extend(if reading {
++                quote!(let #slot = __de.field()?;)
++            } else {
++                quote!(__ser.field(&self.#name)?;)
++            });
++            i += 1;
++            continue;
++        }
++        let end = i + scalars.len();
++        let names = &names[i..end];
++        let slots = &slots[i..end];
++        let check = scalar_check(&scalars);
++        body.extend(if reading {
++            quote! {
++                let __span = if #check { __de.try_get_array::<#width>() } else { None };
++                let (#(#slots,)*) = if let Some(__span) = __span {
++                    let mut __src = __span.as_slice();
++                    (#(#krate::bsatn::from_reader::<#scalars>(&mut __src)?,)*)
++                } else {
++                    (#(__de.field::<#scalars>()?,)*)
++                };
++            }
++        } else {
++            quote! {
++                if #check {
++                    let mut __bytes = [0u8; #width];
++                    let mut __dst = __bytes.as_mut_slice();
++                    #(#krate::bsatn::to_writer(&mut __dst, &self.#names)?;)*
++                    __ser.write_field_bytes(&__bytes);
++                } else {
++                    #(__ser.field(&self.#names)?;)*
++                }
++            }
++        });
++        i = end;
++    }
++    body.extend(if reading {
++        quote!(Ok(Self { #(#names: #slots,)* }))
++    } else {
++        quote!(Ok(()))
++    });
++    body
+ }
+ 
+ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
+@@ -358,32 +425,34 @@ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
+ 
+     match &ty.data {
+         SatsTypeData::Product(fields) => {
+-            let mut fast_body = None;
+-            if let Some(fields) = extract_repr_c_primitive(ty) {
+-                fast_body = Some(quote! {
+-                    #[inline(always)]
+-                    fn deserialize_from_bsatn<R: #spacetimedb_lib::buffer::BufReader<'de>>(
+-                        mut deserializer: #spacetimedb_lib::bsatn::Deserializer<'de, R>
+-                    ) -> Result<Self, #spacetimedb_lib::bsatn::DecodeError> {
+-                        const _: () = {
+-                            #(#spacetimedb_lib::bsatn::assert_is_primitive_type::<#fields>();)*
+-                        };
+-                        // This guarantees that `Self` has no padding.
+-                        if const { core::mem::size_of::<Self>() == #(core::mem::size_of::<#fields>())+* } {
+-                            let bytes = deserializer.get_slice(core::mem::size_of::<Self>())?;
+-                            let ptr = bytes as *const [u8] as *const u8 as *const Self;
+-                            // SAFETY:
+-                            // - `ptr` is valid for reads, `size_of::<T>()`.
+-                            // - `ptr` is trivially properly aligned (alignment = 1).
+-                            // - `ptr` points to a properly initialized `Foo`
+-                            //   as we've guaranteed that there is no padding.
+-                            Ok(unsafe { core::ptr::read(ptr) })
++            let read = bsatn_product_fields(ty, fields, true);
++            let bulk = scalar_row(ty, fields).map(|(width, check)| {
++                let names = fields.iter().map(|f| f.ident.unwrap());
++                // Each numeric field accepts every bit pattern. The fixed-vector
++                // decoder supplies exactly the sum of their wire widths.
++                quote! {
++                    #[inline]
++                    fn __deserialize_vec<__D: #spacetimedb_lib::de::Deserializer<'de>>(__de: __D) -> Result<::std::vec::Vec<Self>, __D::Error> {
++                        if #check {
++                            __de.deserialize_fixed_vec(|__bytes: [u8; #width]| {
++                                let mut __src = __bytes.as_slice();
++                                Self { #(#names: #spacetimedb_lib::bsatn::from_reader(&mut __src).expect("complete scalar span"),)* }
++                            })
+                         } else {
+-                            Self::deserialize(deserializer)
++                            __de.deserialize_vec()
+                         }
+                     }
+-                });
+-            }
++                }
++            });
++            let fast_body = quote! {
++                #bulk
++                #[inline]
++                fn deserialize_from_bsatn<__R: #spacetimedb_lib::buffer::BufReader<'de>>(
++                    mut __de: #spacetimedb_lib::bsatn::Deserializer<'_, __R>
++                ) -> Result<Self, #spacetimedb_lib::bsatn::DecodeError> {
++                    #read
++                }
++            };
+ 
+             let n_fields = fields.len();
+ 
+@@ -526,6 +595,14 @@ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
+             let variant_names = variants.iter().map(|var| &*var.name).collect::<Vec<_>>();
+             let variant_idents = variants.iter().map(|var| var.ident).collect::<Vec<_>>();
+             let tags = 0u8..;
++            let binary_arms = variants.iter().zip(0u8..).map(|(var, tag)| {
++                let ident = var.ident;
++                if let Some(member) = &var.member {
++                    quote!(#tag => Ok(Self::#ident { #member: __de.field()? }))
++                } else {
++                    quote!(#tag => Ok(Self::#ident))
++                }
++            });
+             let arms = variants.iter().map(|var| {
+                 let ident = var.ident;
+                 if let (Some(member), Some(ty)) = (&var.member, var.ty) {
+@@ -557,6 +634,17 @@ pub(crate) fn derive_deserialize(ty: &SatsType<'_>) -> TokenStream {
+                 #[allow(clippy::all)]
+                 const _: () = {
+                     impl #de_impl_generics #spacetimedb_lib::de::Deserialize<'de> for #name #ty_generics #de_where_clause {
++                        #[inline]
++                        fn deserialize_from_bsatn<__R: #spacetimedb_lib::buffer::BufReader<'de>>(
++                            mut __de: #spacetimedb_lib::bsatn::Deserializer<'_, __R>
++                        ) -> Result<Self, #spacetimedb_lib::bsatn::DecodeError> {
++                            match __de.field::<::core::primitive::u8>()? {
++                                #(#binary_arms,)*
++                                __tag => Err(#spacetimedb_lib::bsatn::DecodeError::InvalidTag {
++                                    tag: __tag, sum_name: Some(#tuple_name.to_owned()),
++                                }),
++                            }
++                        }
+                         fn deserialize<D: #spacetimedb_lib::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                             deserializer.deserialize_sum(__SumVisitor {
+                                 _marker: std::marker::PhantomData::<fn() -> #name #ty_generics>,
+@@ -648,39 +736,66 @@ pub(crate) fn derive_serialize(ty: &SatsType) -> TokenStream {
+     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+ 
+     let mut fast_body = None;
++    let size_hint;
+     let body = match &ty.data {
+         SatsTypeData::Product(fields) => {
+-            if let Some(fields) = extract_repr_c_primitive(ty) {
+-                fast_body = Some(quote! {
+-                    #[inline(always)]
+-                    fn serialize_into_bsatn<W: #spacetimedb_lib::buffer::BufWriter>(
+-                            &self,
+-                            serializer: #spacetimedb_lib::bsatn::Serializer<'_, W>
+-                    ) -> Result<(), #spacetimedb_lib::bsatn::EncodeError> {
+-                        const _: () = {
+-                            #(#spacetimedb_lib::bsatn::assert_is_primitive_type::<#fields>();)*
++            let names = fields.iter().map(|field| field.ident.unwrap());
++            let types = fields.iter().map(|field| field.ty);
++            size_hint = Some(quote! {
++                const BSATN_FIXED_SIZE: ::core::option::Option<usize> =
++                    #spacetimedb_lib::bsatn::product_width(&[#(<#types as #serialize_t>::BSATN_FIXED_SIZE),*]);
++
++                fn bsatn_size_hint(&self) -> ::core::option::Option<usize> {
++                    let __size = 0usize;
++                    #(let __size = __size.checked_add(#spacetimedb_lib::ser::Serialize::bsatn_size_hint(&self.#names)?)?;)*
++                    Some(__size)
++                }
++            });
++            let write = bsatn_product_fields(ty, fields, false);
++            let batch_methods = scalar_row(ty, fields).map(|(width, check)| {
++                let names = fields.iter().map(|f| f.ident.unwrap());
++                let pack = quote! {
++                    let mut __bytes = [0u8; #width];
++                    let mut __dst = __bytes.as_mut_slice();
++                    #(#spacetimedb_lib::bsatn::to_writer(&mut __dst, &__row.#names).expect("scalar write");)*
++                    __bytes
++                };
++                let packed = ty.is_repr_c.then(|| quote! {
++                    if #check && ::core::cfg!(target_endian = "little") && ::core::mem::size_of::<Self>() == #width {
++                        // SAFETY: repr(C) fixes field order. The type checks identify
++                        // primitive numbers, and the size check excludes all padding.
++                        let __bytes = unsafe {
++                            ::core::slice::from_raw_parts(__rows.as_ptr().cast::<::core::primitive::u8>(), ::core::mem::size_of_val(__rows))
+                         };
+-                        // This guarantees that `Self` has no padding.
+-                        if const { core::mem::size_of::<Self>() == #(core::mem::size_of::<#fields>())+* } {
+-                            // SAFETY:
+-                            // - We know `self` is non-null as it's a shared reference
+-                            //   and we know it's valid for reads for `core::mem::size_of::<Self>()` bytes.
+-                            //   Alignment of `u8` is 1, so it's trivially satisfied.
+-                            //   - The slice is all within `self`, so in the same allocated object.
+-                            // - `self` does point to `core::mem::size_of::<Self>()` consecutive `u8`s,
+-                            //    as per `assert_is_primitive_type` above,
+-                            //    we know none of the fields of `Self` have any padding.
+-                            // - We're not going to mutate the memory within `bytes`.
+-                            // - We know `core::mem::size_of::<Self>() < isize::MAX`.
+-                            let bytes = unsafe { core::slice::from_raw_parts(self as *const _ as *const u8, core::mem::size_of::<Self>()) };
+-                            serializer.raw_write_bytes(bytes);
+-                            Ok(())
+-                        } else {
+-                            self.serialize(serializer)
+-                        }
++                        return __ser.serialize_packed_array(__rows, __bytes);
+                     }
+                 });
+-            }
++                quote! {
++                    #[inline]
++                    fn __bsatn_vec(&self) -> ::core::option::Option<::std::vec::Vec<::core::primitive::u8>> {
++                        if !(#check) { return None; }
++                        let __row = self;
++                        Some({ #pack }.to_vec())
++                    }
++                    fn __serialize_array<__S: #spacetimedb_lib::ser::Serializer>(__rows: &[Self], __ser: __S) -> Result<__S::Ok, __S::Error> {
++                        #packed
++                        if #check && __rows.len() >= 8 {
++                            __ser.serialize_fixed_array(__rows, |__row| { #pack })
++                        } else {
++                            __ser.serialize_slice(__rows)
++                        }
++                    }
++                }
++            });
++            fast_body = Some(quote! {
++                #batch_methods
++                #[inline]
++                fn serialize_into_bsatn<__W: #spacetimedb_lib::buffer::BufWriter>(
++                    &self, mut __ser: #spacetimedb_lib::bsatn::Serializer<'_, __W>
++                ) -> Result<(), #spacetimedb_lib::bsatn::EncodeError> {
++                    #write
++                }
++            });
+ 
+             let fieldnames = fields.iter().map(|field| field.ident.unwrap());
+             let tys = fields.iter().map(|f| &f.ty);
+@@ -708,6 +823,25 @@ pub(crate) fn derive_serialize(ty: &SatsType) -> TokenStream {
+                     }
+                 }
+             });
++            let hints = variants.iter().map(|var| {
++                let name = var.ident;
++                if let Some(member) = &var.member {
++                    quote!(Self::#name { #member: __v } => #spacetimedb_lib::ser::Serialize::bsatn_size_hint(__v)?.checked_add(1))
++                } else {
++                    quote!(Self::#name => Some(1))
++                }
++            });
++            let width = variants.iter().all(|v| v.member.is_none()).then(|| {
++                quote! {
++                    const BSATN_FIXED_SIZE: ::core::option::Option<usize> = Some(1);
++                }
++            });
++            size_hint = Some(quote! {
++                #width
++                fn bsatn_size_hint(&self) -> ::core::option::Option<usize> {
++                    match self { #(#hints,)* _ => None }
++                }
++            });
+             quote!(match self {
+                 #(#arms)*
+                 _ => unreachable!(),
+@@ -717,6 +851,7 @@ pub(crate) fn derive_serialize(ty: &SatsType) -> TokenStream {
+     quote! {
+         impl #impl_generics #spacetimedb_lib::ser::Serialize for #name #ty_generics #where_clause {
+             #fast_body
++            #size_hint
+             // __ reserved name for binding to prevent name conflicts. See module-level doc comment.
+             fn serialize<S: #spacetimedb_lib::ser::Serializer>(&self, __serializer: S) -> Result<S::Ok, S::Error> {
+                 #body
+diff --git a/crates/sats/src/bsatn.rs b/crates/sats/src/bsatn.rs
+index 35ccc45759d3aa74faea9ebaaacf30c81f2fc37a..5c7a4e48c994bd5458cb9ecbe8b20a770324adae 100644
+--- a/crates/sats/src/bsatn.rs
++++ b/crates/sats/src/bsatn.rs
+@@ -25,8 +25,16 @@ pub fn to_writer<W: BufWriter, T: Serialize + ?Sized>(w: &mut W, value: &T) -> R
+ }
+ 
+ /// Serialize `value` into a `Vec<u8>` in the BSATN format.
++#[inline]
+ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
++    if let Some(bytes) = value.__bsatn_vec() {
++        return Ok(bytes);
++    }
+     let mut v = Vec::new();
++    if let Some(size) = value.bsatn_size_hint() {
++        // A hint from a custom Serialize impl is advisory, including on allocation failure.
++        let _ = v.try_reserve_exact(size);
++    }
+     to_writer(&mut v, value)?;
+     Ok(v)
+ }
+@@ -40,7 +48,7 @@ pub fn to_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, EncodeError> {
+ 
+ /// Deserialize a `T` from the BSATN format in the buffered `reader`.
+ pub fn from_reader<'de, T: Deserialize<'de>>(reader: &mut impl BufReader<'de>) -> Result<T, DecodeError> {
+-    T::deserialize(Deserializer::new(reader))
++    T::deserialize_from_bsatn(Deserializer::new(reader))
+ }
+ 
+ /// Deserialize a `T` from the BSATN format in `bytes`.
+@@ -226,6 +234,22 @@ is_primitive_type!(u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, f32, f64);
+ /// This is purely intended for use in `crates/bindings-macro`.
+ pub const fn assert_is_primitive_type<T: IsPrimitiveType>() {}
+ 
++/// Compute a product's fixed wire width, if all fields have one.
++#[doc(hidden)]
++pub const fn product_width(widths: &[Option<usize>]) -> Option<usize> {
++    let mut total = 0usize;
++    let mut i = 0;
++    while i < widths.len() {
++        let Some(width) = widths[i] else { return None };
++        let Some(next) = total.checked_add(width) else {
++            return None;
++        };
++        total = next;
++        i += 1;
++    }
++    Some(total)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{to_vec, DecodeError, Deserializer};
+diff --git a/crates/sats/src/bsatn/de.rs b/crates/sats/src/bsatn/de.rs
+index 3d72525040765dffe4e33763c49c0904c0fc9c44..e92dbacd2ca5fba7c26731e53b18166ecfb2b794 100644
+--- a/crates/sats/src/bsatn/de.rs
++++ b/crates/sats/src/bsatn/de.rs
+@@ -32,11 +32,33 @@ impl<'a, 'de, R: BufReader<'de>> Deserializer<'a, R> {
+         self.reader.get_slice(len)
+     }
+ 
++    /// Probe a whole scalar run. On short input, leave the individual field
++    /// readers to advance the cursor and report the usual field-specific error.
++    #[inline]
++    #[doc(hidden)]
++    pub fn try_get_array<const N: usize>(&mut self) -> Option<&'de [u8; N]> {
++        self.reader.get_array_chunk()
++    }
++
++    /// Decode the next field of a derived BSATN product.
++    #[inline]
++    #[doc(hidden)]
++    pub fn field<T: de::Deserialize<'de>>(&mut self) -> Result<T, DecodeError> {
++        T::deserialize_from_bsatn(self.reborrow())
++    }
++
+     /// Reads a byte slice from the `reader`.
+     fn deserialize_bytes_inner(mut self) -> Result<&'de [u8], DecodeError> {
+         let len = self.reborrow().deserialize_len()?;
+         self.get_slice(len)
+     }
++
++    /// Check the complete span before using an untrusted element count for allocation.
++    fn fixed_payload(mut self, width: usize) -> Result<(usize, &'de [u8]), DecodeError> {
++        let len = self.reborrow().deserialize_len()?;
++        let size = len.checked_mul(width).ok_or(DecodeError::AllocationFailed(len))?;
++        Ok((len, self.get_slice(size)?))
++    }
+ }
+ 
+ impl de::Error for DecodeError {
+@@ -57,6 +79,10 @@ impl de::Error for DecodeError {
+ impl<'de, R: BufReader<'de>> de::Deserializer<'de> for Deserializer<'_, R> {
+     type Error = DecodeError;
+ 
++    fn deserialize_value<T: de::Deserialize<'de>>(self) -> Result<T, DecodeError> {
++        T::deserialize_from_bsatn(self)
++    }
++
+     fn deserialize_product<V: de::ProductVisitor<'de>>(self, visitor: V) -> Result<V::Output, DecodeError> {
+         visitor.visit_seq_product(self)
+     }
+@@ -93,6 +119,36 @@ impl<'de, R: BufReader<'de>> de::Deserializer<'de> for Deserializer<'_, R> {
+     fn deserialize_u64(self) -> Result<u64, DecodeError> {
+         self.reader.get_u64()
+     }
++    fn deserialize_vec<T: de::Deserialize<'de>>(mut self) -> Result<Vec<T>, DecodeError> {
++        let len = self.reborrow().deserialize_len()?;
++        let cap = len.min(de::RESERVE_ARRAY_ELEMENTS);
++        let mut values = Vec::new();
++        values
++            .try_reserve_exact(cap)
++            .map_err(|_| DecodeError::AllocationFailed(cap))?;
++        for _ in 0..len {
++            values.push(self.field()?);
++        }
++        Ok(values)
++    }
++    #[inline(always)]
++    fn deserialize_fixed_vec<T: de::Deserialize<'de>, const N: usize>(
++        self,
++        decode: impl Fn([u8; N]) -> T,
++    ) -> Result<Vec<T>, DecodeError> {
++        if N == 0 {
++            return self.deserialize_array(de::BasicVecVisitor);
++        }
++        let (len, bytes) = self.fixed_payload(N)?;
++        let chunks = bytes.as_chunks::<N>().0;
++        let mut values = Vec::new();
++        values
++            .try_reserve_exact(len)
++            .map_err(|_| DecodeError::AllocationFailed(len))?;
++        values.extend(chunks.iter().copied().map(decode));
++        Ok(values)
++    }
++
+     fn deserialize_u128(self) -> Result<u128, DecodeError> {
+         self.reader.get_u128()
+     }
+diff --git a/crates/sats/src/bsatn/ser.rs b/crates/sats/src/bsatn/ser.rs
+index 772543a990819ade7f4fba4d179d1b24cd9a52ce..8a4db05ec61cdf5c6884dd7333f8ab96e2812502 100644
+--- a/crates/sats/src/bsatn/ser.rs
++++ b/crates/sats/src/bsatn/ser.rs
+@@ -31,6 +31,24 @@ impl<W: BufWriter> Serializer<'_, W> {
+     pub fn raw_write_bytes(self, bytes: &[u8]) {
+         self.writer.put_slice(bytes);
+     }
++
++    pub(crate) fn shared_bytes(self, bytes: &bytes::Bytes) -> Result<(), BsatnError> {
++        self.writer.put_len_prefixed_bytes(wire_len(bytes.len())?, bytes);
++        Ok(())
++    }
++
++    /// Write the next field of a derived BSATN product.
++    #[inline]
++    #[doc(hidden)]
++    pub fn field<T: super::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), BsatnError> {
++        value.serialize_into_bsatn(self.reborrow())
++    }
++
++    #[inline]
++    #[doc(hidden)]
++    pub fn write_field_bytes(&mut self, bytes: &[u8]) {
++        self.writer.put_slice(bytes);
++    }
+ }
+ 
+ /// An error during BSATN serialization.
+@@ -55,13 +73,9 @@ impl Error for BsatnError {
+     }
+ }
+ 
+-/// Writes `len` converted to a `u32` to `writer`.
+-///
+-/// Errors if `len` would not fit in a `u32`.
+-fn put_len(writer: &mut impl BufWriter, len: usize) -> Result<(), BsatnError> {
+-    let len = len.try_into().map_err(|_| BsatnError::custom("len too long"))?;
+-    writer.put_u32(len);
+-    Ok(())
++/// BSATN length prefixes count elements, not payload bytes.
++fn wire_len(len: usize) -> Result<u32, BsatnError> {
++    len.try_into().map_err(|_| BsatnError::custom("len too long"))
+ }
+ 
+ impl<W: BufWriter> ser::Serializer for Serializer<'_, W> {
+@@ -135,14 +149,28 @@ impl<W: BufWriter> ser::Serializer for Serializer<'_, W> {
+         self.serialize_bytes(v.as_bytes())
+     }
+     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+-        put_len(self.writer, v.len())?; // N.B. `v.len() > u32::MAX` isn't allowed.
+-        self.writer.put_slice(v);
++        self.writer.put_len_prefixed_slice(wire_len(v.len())?, v);
+         Ok(())
+     }
+     fn serialize_array(self, len: usize) -> Result<Self::SerializeArray, Self::Error> {
+-        put_len(self.writer, len)?; // N.B. `len > u32::MAX` isn't allowed.
++        self.writer.put_u32(wire_len(len)?);
+         Ok(self)
+     }
++    #[inline]
++    fn serialize_packed_array<T: super::Serialize>(self, values: &[T], payload: &[u8]) -> Result<(), Self::Error> {
++        self.writer.put_len_prefixed_slice(wire_len(values.len())?, payload);
++        Ok(())
++    }
++    #[inline]
++    fn serialize_fixed_array<T: super::Serialize, const N: usize>(
++        self,
++        values: &[T],
++        pack: impl Fn(&T) -> [u8; N],
++    ) -> Result<(), Self::Error> {
++        self.writer.put_u32(wire_len(values.len())?);
++        self.writer.put_fixed_rows(values, pack);
++        Ok(())
++    }
+     fn serialize_seq_product(self, _len: usize) -> Result<Self::SerializeSeqProduct, Self::Error> {
+         Ok(self)
+     }
+@@ -157,7 +185,7 @@ impl<W: BufWriter> ser::Serializer for Serializer<'_, W> {
+         value: &T,
+     ) -> Result<Self::Ok, Self::Error> {
+         self.writer.put_u8(tag);
+-        value.serialize(self)
++        value.serialize_into_bsatn(self)
+     }
+ 
+     unsafe fn serialize_bsatn<Ty>(self, ty: &Ty, bsatn: &[u8]) -> Result<Self::Ok, Self::Error>
+@@ -196,7 +224,7 @@ impl<W: BufWriter> ser::Serializer for Serializer<'_, W> {
+         debug_assert!(String::from_utf8(concat_bytes_slow(total_len, string.clone())).is_ok());
+ 
+         // We need to len-prefix to make this BSATN.
+-        put_len(self.writer, total_len)?;
++        self.writer.put_u32(wire_len(total_len)?);
+ 
+         for chunk in string {
+             self.writer.put_slice(chunk);
+@@ -220,7 +248,7 @@ impl<W: BufWriter> SerializeArray for Serializer<'_, W> {
+     type Error = BsatnError;
+ 
+     fn serialize_element<T: super::Serialize + ?Sized>(&mut self, elem: &T) -> Result<(), Self::Error> {
+-        elem.serialize(self.reborrow())
++        elem.serialize_into_bsatn(self.reborrow())
+     }
+ 
+     fn end(self) -> Result<Self::Ok, Self::Error> {
+@@ -233,7 +261,7 @@ impl<W: BufWriter> SerializeSeqProduct for Serializer<'_, W> {
+     type Error = BsatnError;
+ 
+     fn serialize_element<T: super::Serialize + ?Sized>(&mut self, elem: &T) -> Result<(), Self::Error> {
+-        elem.serialize(self.reborrow())
++        elem.serialize_into_bsatn(self.reborrow())
+     }
+     fn end(self) -> Result<Self::Ok, Self::Error> {
+         Ok(())
+diff --git a/crates/sats/src/buffer.rs b/crates/sats/src/buffer.rs
+index f8b03fe3a15cdaf628d5c1f21135daa5691aaa82..0290462f2dff3f1def8feaababef4e7d8b7223f7 100644
+--- a/crates/sats/src/buffer.rs
++++ b/crates/sats/src/buffer.rs
+@@ -79,6 +79,27 @@ pub trait BufWriter {
+     /// All other methods are provided.
+     fn put_slice(&mut self, slice: &[u8]);
+ 
++    /// Write a BSATN element count and its contiguous payload.
++    fn put_len_prefixed_slice(&mut self, count: u32, payload: &[u8]) {
++        self.put_u32(count);
++        self.put_slice(payload);
++    }
++
++    /// A scatter/gather writer may retain the backing allocation rather than copy it.
++    fn put_len_prefixed_bytes(&mut self, len: u32, bytes: &bytes::Bytes) {
++        self.put_len_prefixed_slice(len, bytes);
++    }
++
++    /// Append fixed-width wire blocks, without a count prefix.
++    fn put_fixed_rows<T, const N: usize>(&mut self, rows: &[T], pack: impl Fn(&T) -> [u8; N])
++    where
++        Self: Sized,
++    {
++        for row in rows {
++            self.put_slice(&pack(row));
++        }
++    }
++
+     /// Writes a `u8` to the buffer in little-endian (LE) encoding.
+     fn put_u8(&mut self, val: u8) {
+         self.put_slice(&val.to_le_bytes())
+@@ -299,6 +320,24 @@ pub trait BufReader<'de> {
+ }
+ 
+ impl BufWriter for Vec<u8> {
++    #[inline]
++    fn put_fixed_rows<T, const N: usize>(&mut self, rows: &[T], pack: impl Fn(&T) -> [u8; N]) {
++        append_fixed_rows(self, rows, pack);
++    }
++    #[inline]
++    fn put_len_prefixed_slice(&mut self, count: u32, payload: &[u8]) {
++        let len = size_of::<u32>() + payload.len();
++        // `to_vec` starts empty: allocate the complete field directly. When
++        // appending to an existing buffer, keep Vec's amortized growth.
++        if self.capacity() == 0 {
++            *self = Vec::with_capacity(len);
++        } else {
++            self.reserve(len);
++        }
++        self.extend_from_slice(&count.to_le_bytes());
++        self.extend_from_slice(payload);
++    }
++
+     fn put_slice(&mut self, slice: &[u8]) {
+         self.extend_from_slice(slice);
+     }
+@@ -316,11 +355,51 @@ impl BufWriter for &mut [u8] {
+ }
+ 
+ impl BufWriter for BytesMut {
++    #[inline]
++    fn put_len_prefixed_slice(&mut self, count: u32, payload: &[u8]) {
++        let prefix = count.to_le_bytes();
++        // SAFETY: the two copies initialize the entire reserved range.
++        unsafe {
++            crate::bsatn::BufReservedFill::reserve_and_fill(self, prefix.len() + payload.len(), |dst| {
++                let (head, body) = dst.split_at_mut(prefix.len());
++                head.write_copy_of_slice(&prefix);
++                body.write_copy_of_slice(payload);
++            });
++        }
++    }
++
++    fn put_fixed_rows<T, const N: usize>(&mut self, rows: &[T], pack: impl Fn(&T) -> [u8; N]) {
++        append_fixed_rows(self, rows, pack);
++    }
+     fn put_slice(&mut self, slice: &[u8]) {
+         BufMut::put_slice(self, slice);
+     }
+ }
+ 
++/// Fill the final allocation directly. In particular, don't zero-fill the
++/// payload or allocate a temporary output vector before overwriting it.
++#[inline]
++fn append_fixed_rows<T, const N: usize>(
++    buf: &mut impl crate::bsatn::BufReservedFill,
++    rows: &[T],
++    pack: impl Fn(&T) -> [u8; N],
++) {
++    if N == 0 {
++        return;
++    }
++    let len = rows.len().checked_mul(N).expect("wire length overflow");
++    // SAFETY: there are exactly rows.len() slots of N bytes in dst. Each
++    // iteration initializes its whole slot. If pack panics, reserve_and_fill
++    // never publishes the new length.
++    unsafe {
++        buf.reserve_and_fill(len, |dst| {
++            for (slot, row) in dst.as_chunks_mut::<N>().0.iter_mut().zip(rows) {
++                slot.write_copy_of_slice(&pack(row));
++            }
++        });
++    }
++}
++
+ /// A [`BufWriter`] that only counts the bytes.
+ #[derive(Default)]
+ pub struct CountWriter {
+@@ -344,6 +423,13 @@ impl CountWriter {
+ }
+ 
+ impl BufWriter for CountWriter {
++    fn put_fixed_rows<T, const N: usize>(&mut self, rows: &[T], _: impl Fn(&T) -> [u8; N]) {
++        self.num_bytes = rows
++            .len()
++            .checked_mul(N)
++            .and_then(|n| self.num_bytes.checked_add(n))
++            .expect("wire length overflow");
++    }
+     fn put_slice(&mut self, slice: &[u8]) {
+         self.num_bytes += slice.len();
+     }
+diff --git a/crates/sats/src/de.rs b/crates/sats/src/de.rs
+index e756fc36c15ebe5efebeb4344ac3c3f91dfd7608..adec9686d3a15ac0d09d9f6bdbca8010a38d19c2 100644
+--- a/crates/sats/src/de.rs
++++ b/crates/sats/src/de.rs
+@@ -33,6 +33,11 @@ pub trait Deserializer<'de>: Sized {
+     /// The error type that can be returned if some error occurs during deserialization.
+     type Error: Error;
+ 
++    /// Decode a typed value, allowing the format to select its specialized decoder.
++    fn deserialize_value<T: Deserialize<'de>>(self) -> Result<T, Self::Error> {
++        T::deserialize(self)
++    }
++
+     /// Deserializes a product value from the input.
+     fn deserialize_product<V: ProductVisitor<'de>>(self, visitor: V) -> Result<V::Output, Self::Error>;
+ 
+@@ -123,6 +128,27 @@ pub trait Deserializer<'de>: Sized {
+     /// Deserializes a `u64` value from the input.
+     fn deserialize_u64(self) -> Result<u64, Self::Error>;
+ 
++    /// Deserializes an owned array of `u64`s. Binary formats can read these
++    /// in blocks (e.g. the offsets in a variable-size BSATN row list).
++    #[inline(always)]
++    fn deserialize_u64_vec(self) -> Result<Vec<u64>, Self::Error> {
++        self.deserialize_fixed_vec(u64::from_le_bytes)
++    }
++
++    /// Decode a sequence of typed elements into a vector.
++    fn deserialize_vec<T: Deserialize<'de>>(self) -> Result<Vec<T>, Self::Error> {
++        self.deserialize_array(BasicVecVisitor)
++    }
++
++    /// Deserialize an owned array whose elements each occupy `N` BSATN bytes.
++    /// `decode` converts one complete element, without assuming input alignment.
++    fn deserialize_fixed_vec<T: Deserialize<'de>, const N: usize>(
++        self,
++        _decode: impl Fn([u8; N]) -> T,
++    ) -> Result<Vec<T>, Self::Error> {
++        self.deserialize_array(BasicVecVisitor)
++    }
++
+     /// Deserializes a `u128` value from the input.
+     fn deserialize_u128(self) -> Result<u128, Self::Error>;
+ 
+@@ -685,8 +711,9 @@ pub trait Deserialize<'de>: Sized {
+ 
+     #[doc(hidden)]
+     /// Deserialize this value from the given the BSATN `deserializer`.
++    #[inline(always)]
+     fn deserialize_from_bsatn<R: BufReader<'de>>(
+-        deserializer: bsatn::Deserializer<'de, R>,
++        deserializer: bsatn::Deserializer<'_, R>,
+     ) -> Result<Self, bsatn::DecodeError> {
+         Self::deserialize(deserializer)
+     }
+@@ -695,7 +722,7 @@ pub trait Deserialize<'de>: Sized {
+     #[doc(hidden)]
+     #[inline(always)]
+     fn __deserialize_vec<D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Self>, D::Error> {
+-        deserializer.deserialize_array(BasicVecVisitor)
++        deserializer.deserialize_vec()
+     }
+ 
+     #[doc(hidden)]
+@@ -726,7 +753,7 @@ impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for PhantomData<T> {
+     type Output = T;
+ 
+     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Output, D::Error> {
+-        T::deserialize(deserializer)
++        deserializer.deserialize_value()
+     }
+ }
+ 
+@@ -769,12 +796,14 @@ impl<T, const N: usize> GrowingVec<T> for SmallVec<[T; N]> {
+     }
+ }
+ 
++/// Initial reservation limit for a count not yet checked against a complete payload.
++pub(crate) const RESERVE_ARRAY_ELEMENTS: usize = 4096;
++
+ /// A basic implementation of `ArrayVisitor::visit` using the provided size hint.
+ pub fn array_visit<'de, A: ArrayAccess<'de>, V: GrowingVec<A::Element>>(mut access: A) -> Result<V, A::Error> {
+     // Don’t blindly trust length prefixes when reserving initial capacity
+     // for decoding array elements, as malformed input could generate a huge allocation,
+     // potentially resulting in an OOM kill.
+-    const RESERVE_ARRAY_ELEMENTS: usize = 4096;
+     let cap = access.size_hint().unwrap_or(0);
+     let mut v = V::try_with_capacity(cap.min(RESERVE_ARRAY_ELEMENTS))?;
+     while let Some(x) = access.next_element()? {
+diff --git a/crates/sats/src/de/impls.rs b/crates/sats/src/de/impls.rs
+index 4e777a11be03934ef5ee3d3ed42eb7a104cbe0ed..bf9927e39c3136d4bca9022d279ea4e5e5b15747 100644
+--- a/crates/sats/src/de/impls.rs
++++ b/crates/sats/src/de/impls.rs
+@@ -44,19 +44,27 @@ macro_rules! impl_deserialize {
+     };
+ }
+ 
+-/// Implements [`Deserialize`] for a primitive type.
+-///
+-/// The `$method` is a parameterless method on `deserializer` to call.
+-macro_rules! impl_prim {
+-    ($(($prim:ty, $method:ident))*) => {
+-        $(impl_deserialize!([] $prim, de => de.$method());)*
+-    };
++impl_deserialize!([] bool, de => de.deserialize_bool());
++
++macro_rules! impl_number {
++    ($(($prim:ty, $method:ident))*) => {$(
++        impl<'de> Deserialize<'de> for $prim {
++            fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
++                de.$method()
++            }
++
++            #[inline(always)]
++            fn __deserialize_vec<D: Deserializer<'de>>(de: D) -> Result<Vec<Self>, D::Error> {
++                de.deserialize_fixed_vec(Self::from_le_bytes)
++            }
++        }
++    )*};
+ }
+ 
+-impl_prim! {
+-    (bool, deserialize_bool)
+-    /*(u8, deserialize_u8)*/ (u16, deserialize_u16) (u32, deserialize_u32) (u64, deserialize_u64) (u128, deserialize_u128) (u256, deserialize_u256)
+-    (i8, deserialize_i8)     (i16, deserialize_i16) (i32, deserialize_i32) (i64, deserialize_i64) (i128, deserialize_i128) (i256, deserialize_i256)
++impl_number! {
++    (u16, deserialize_u16) (u32, deserialize_u32) (u128, deserialize_u128)
++    (u256, deserialize_u256) (i256, deserialize_i256)
++    (i8, deserialize_i8) (i16, deserialize_i16) (i32, deserialize_i32) (i64, deserialize_i64) (i128, deserialize_i128)
+     (f32, deserialize_f32) (f64, deserialize_f64)
+ }
+ 
+@@ -103,6 +111,7 @@ macro_rules! impl_deserialize_tuple {
+             type Output = ($($ty_name,)*);
+             fn product_name(&self) -> Option<&str> { None }
+             fn product_len(&self) -> usize { crate::count!($($ty_name)*) }
++            #[inline]
+             fn visit_seq_product<A: SeqProductAccess<'de>>(self, mut _prod: A) -> Result<Self::Output, A::Error> {
+                 $(
+                     #[allow(non_snake_case)]
+@@ -211,6 +220,17 @@ impl<'de> Deserialize<'de> for u8 {
+     }
+ }
+ 
++impl<'de> Deserialize<'de> for u64 {
++    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        deserializer.deserialize_u64()
++    }
++
++    #[inline(always)]
++    fn __deserialize_vec<D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Self>, D::Error> {
++        deserializer.deserialize_u64_vec()
++    }
++}
++
+ impl_deserialize!([] F32, de => f32::deserialize(de).map(Into::into));
+ impl_deserialize!([] F64, de => f64::deserialize(de).map(Into::into));
+ impl_deserialize!(
+@@ -223,11 +243,18 @@ impl_deserialize!(
+     de => <Cow<'_, str>>::deserialize(de).map(|s| (&*s).into()),
+     de => <&str>::validate(de)
+ );
+-impl_deserialize!(
+-    [T: Deserialize<'de>] Vec<T>,
+-    de => T::__deserialize_vec(de),
+-    de => de.validate_array_seed(BasicVecVisitor, PhantomData::<T>)
+-);
++impl<'de, T: Deserialize<'de>> Deserialize<'de> for Vec<T> {
++    // Keep the forwarding layer transparent: materializing Result<Vec<T>, _>
++    // at each boundary is particularly expensive for singleton numeric arrays.
++    #[inline(always)]
++    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
++        T::__deserialize_vec(de)
++    }
++
++    fn validate<D: Deserializer<'de>>(de: D) -> Result<(), D::Error> {
++        de.validate_array_seed(BasicVecVisitor, PhantomData::<T>)
++    }
++}
+ impl_deserialize!(
+     [T: Deserialize<'de>, const N: usize] SmallVec<[T; N]>,
+     de => de.deserialize_array(BasicSmallVecVisitor),
+@@ -764,7 +791,7 @@ impl<'de> DeserializeSeed<'de> for WithTypespace<'_, ArrayType> {
+             de: D,
+             map: impl FnOnce(Box<[T]>) -> ArrayValue,
+         ) -> Result<ArrayValue, D::Error> {
+-            de.deserialize_array(BasicVecVisitor).map(<Box<[_]>>::from).map(map)
++            Box::<[T]>::deserialize(de).map(map)
+         }
+ 
+         let mut ty = &*self.ty().elem_ty;
+diff --git a/crates/sats/src/ser.rs b/crates/sats/src/ser.rs
+index 229d1d7c0d8fab3582ec7f46b1bc3602006e85aa..8e50de29357b067b4723dc14818230e703d1ede4 100644
+--- a/crates/sats/src/ser.rs
++++ b/crates/sats/src/ser.rs
+@@ -103,6 +103,31 @@ pub trait Serializer: Sized {
+     /// The argument is the number of elements in the sequence.
+     fn serialize_array(self, len: usize) -> Result<Self::SerializeArray, Self::Error>;
+ 
++    /// Serialize the elements of a slice individually.
++    fn serialize_slice<T: Serialize>(self, values: &[T]) -> Result<Self::Ok, Self::Error> {
++        let mut array = self.serialize_array(values.len())?;
++        for value in values {
++            array.serialize_element(value)?;
++        }
++        array.end()
++    }
++
++    /// Serialize `values` with their concatenated BSATN encodings (without a length prefix)
++    /// already available in `payload`. Other formats serialize the original elements.
++    fn serialize_packed_array<T: Serialize>(self, values: &[T], _payload: &[u8]) -> Result<Self::Ok, Self::Error> {
++        self.serialize_slice(values)
++    }
++
++    /// Like a packed array, but build each wire block without assuming native layout.
++    #[doc(hidden)]
++    fn serialize_fixed_array<T: Serialize, const N: usize>(
++        self,
++        values: &[T],
++        _pack: impl Fn(&T) -> [u8; N],
++    ) -> Result<Self::Ok, Self::Error> {
++        self.serialize_slice(values)
++    }
++
+     /// Begin to serialize a product with unnamed fields.
+     /// This call must be followed by zero or more calls to [`SerializeSeqProduct::serialize_element`],
+     /// then a call to [`SerializeSeqProduct::end`].
+@@ -285,6 +310,23 @@ pub trait Serialize {
+     /// Serialize `self` in the data format of `S` using the provided `serializer`.
+     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+ 
++    /// BSATN bytes per element when independent of its value (not its native layout).
++    #[doc(hidden)]
++    const BSATN_FIXED_SIZE: Option<usize> = None;
++
++    /// Return the BSATN size if cheaply known, without serializing or scanning long collections.
++    /// Used only for initial buffer capacity; `None` uses normal amortized growth.
++    #[doc(hidden)]
++    fn bsatn_size_hint(&self) -> Option<usize> {
++        Self::BSATN_FIXED_SIZE
++    }
++
++    /// A fixed-size value can return a copy of its complete wire block directly.
++    #[doc(hidden)]
++    fn __bsatn_vec(&self) -> Option<Vec<u8>> {
++        None
++    }
++
+     #[doc(hidden)]
+     /// Serialize `self` in the data format BSATN using the provided BSATN `serializer`.
+     fn serialize_into_bsatn<W: BufWriter>(
+@@ -302,11 +344,7 @@ pub trait Serialize {
+     where
+         Self: Sized,
+     {
+-        let mut vec = serializer.serialize_array(this.len())?;
+-        for elem in this {
+-            vec.serialize_element(elem)?;
+-        }
+-        vec.end()
++        serializer.serialize_slice(this)
+     }
+ }
+ 
+diff --git a/crates/sats/src/ser/impls.rs b/crates/sats/src/ser/impls.rs
+index a4b008bad48d8a840856bec00331227512746aec..37037f2c48a6d1d00a940be6bdaab2006cfbaf9f 100644
+--- a/crates/sats/src/ser/impls.rs
++++ b/crates/sats/src/ser/impls.rs
+@@ -30,18 +30,24 @@ use std::sync::Arc;
+ /// ```
+ #[macro_export]
+ macro_rules! impl_serialize {
+-    ([$($generics:tt)*] $(where [$($wc:tt)*])? $typ:ty, ($self:ident, $ser:ident) => $body:expr) => {
++    ([$($generics:tt)*] $(where [$($wc:tt)*])? $typ:ty, ($self:ident, $ser:ident) => $body:expr $(, $this:ident => $hint:expr)?) => {
+         impl<$($generics)*> $crate::ser::Serialize for $typ $(where $($wc)*)? {
+             fn serialize<S: $crate::ser::Serializer>($self: &Self, $ser: S) -> Result<S::Ok, S::Error> {
+                 $body
+             }
++            $(fn bsatn_size_hint($this: &Self) -> Option<usize> { $hint })?
+         }
+     };
+ }
+ 
+ macro_rules! impl_prim {
+     ($(($prim:ty, $method:ident))*) => {
+-        $(impl_serialize!([] $prim, (self, ser) => ser.$method((*self).into()));)*
++        $(impl Serialize for $prim {
++            const BSATN_FIXED_SIZE: Option<usize> = Some(size_of::<Self>());
++            fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
++                ser.$method(*self)
++            }
++        })*
+     };
+ }
+ 
+@@ -59,6 +65,12 @@ macro_rules! impl_serialize_tuple {
+             let ($($ty_name,)*) = self;
+             $(_tup.serialize_element($ty_name)?;)*
+             _tup.end()
++        }, self => {
++            #[allow(non_snake_case)]
++            let ($($ty_name,)*) = self;
++            let size = 0usize;
++            $(let size = size.checked_add($ty_name.bsatn_size_hint()?)?;)*
++            Some(size)
+         });
+     };
+ }
+@@ -76,19 +88,43 @@ impl_serialize_tuple!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+ impl_serialize_tuple!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+ impl_serialize_tuple!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+ 
+-// `u8` is implemented below as we wish to provide different `__serialize_array` impl (see below).
+ impl_prim! {
+     (bool, serialize_bool)
+-                       (u16, serialize_u16) (u32, serialize_u32) (u64, serialize_u64) (u128, serialize_u128) (u256, serialize_u256)
+-    (i8, serialize_i8) (i16, serialize_i16) (i32, serialize_i32) (i64, serialize_i64) (i128, serialize_i128) (i256, serialize_i256)
+-    (f32, serialize_f32) (f64, serialize_f64) (str, serialize_str)
++    (i256, serialize_i256) (u256, serialize_u256)
+ }
+ 
+-// TODO(Centril): this special case doesn't seem well motivated.
+-// Consider generalizing this to apply to all primitive types
+-// so that we can move this into `impl_prim!`.
+-// This will make BSATN-serializing `[u32]` faster for example.
++fn string_size(s: &str) -> Option<usize> {
++    u32::try_from(s.len()).ok()?;
++    s.len().checked_add(size_of::<u32>())
++}
++
++impl_serialize!([] str, (self, ser) => ser.serialize_str(self), self => string_size(self));
++
++macro_rules! impl_number {
++    ($(($prim:ty, $method:ident))*) => {$(
++        impl Serialize for $prim {
++            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++                serializer.$method(*self)
++            }
++            const BSATN_FIXED_SIZE: Option<usize> = Some(size_of::<Self>());
++
++            #[cfg(target_endian = "little")]
++            fn __serialize_array<S: Serializer>(this: &[Self], serializer: S) -> Result<S::Ok, S::Error> {
++                serializer.serialize_packed_array(this, bytemuck::cast_slice(this))
++            }
++        }
++    )*};
++}
++
++impl_number! {
++    (u16, serialize_u16) (u32, serialize_u32) (u64, serialize_u64) (u128, serialize_u128)
++    (i8, serialize_i8) (i16, serialize_i16) (i32, serialize_i32) (i64, serialize_i64) (i128, serialize_i128)
++    (f32, serialize_f32) (f64, serialize_f64)
++}
++
++// Other formats may distinguish bytes from an array of numbers.
+ impl Serialize for u8 {
++    const BSATN_FIXED_SIZE: Option<usize> = Some(1);
+     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+         serializer.serialize_u8(*self)
+     }
+@@ -103,19 +139,35 @@ impl Serialize for u8 {
+ 
+ impl_serialize!([] F32, (self, ser) => f32::from(*self).serialize(ser));
+ impl_serialize!([] F64, (self, ser) => f64::from(*self).serialize(ser));
+-impl_serialize!([T: Serialize] Vec<T>, (self, ser)  => (**self).serialize(ser));
+-impl_serialize!([T: Serialize, const N: usize] SmallVec<[T; N]>, (self, ser)  => (**self).serialize(ser));
+-impl_serialize!([T: Serialize] [T], (self, ser) => T::__serialize_array(self, ser));
+-impl_serialize!([T: Serialize, const N: usize] [T; N], (self, ser) => T::__serialize_array(self, ser));
+-impl_serialize!([T: Serialize + ?Sized] Box<T>, (self, ser) => (**self).serialize(ser));
+-impl_serialize!([T: Serialize + ?Sized] Rc<T>, (self, ser) => (**self).serialize(ser));
+-impl_serialize!([T: Serialize + ?Sized] Arc<T>, (self, ser) => (**self).serialize(ser));
+-impl_serialize!([T: Serialize + ?Sized] &T, (self, ser) => (**self).serialize(ser));
+-impl_serialize!([] String, (self, ser) => ser.serialize_str(self));
+-impl_serialize!([] LeanString, (self, ser) => ser.serialize_str(self));
++fn slice_size<T: Serialize>(items: &[T]) -> Option<usize> {
++    u32::try_from(items.len()).ok()?;
++    if let Some(width) = T::BSATN_FIXED_SIZE {
++        items.len().checked_mul(width)?.checked_add(4)
++    } else if items.len() <= 4 {
++        // Small nested protocol lists can be sized more cheaply than growing the packet.
++        items
++            .iter()
++            .try_fold(4usize, |n, x| n.checked_add(x.bsatn_size_hint()?))
++    } else {
++        None
++    }
++}
++impl_serialize!([T: Serialize] Vec<T>, (self, ser)  => (**self).serialize(ser), self => slice_size(self));
++impl_serialize!([T: Serialize, const N: usize] SmallVec<[T; N]>, (self, ser)  => (**self).serialize(ser), self => slice_size(self));
++impl_serialize!([T: Serialize] [T], (self, ser) => T::__serialize_array(self, ser), self => slice_size(self));
++impl_serialize!([T: Serialize, const N: usize] [T; N], (self, ser) => T::__serialize_array(self, ser), self => slice_size(self));
++impl_serialize!([T: Serialize + ?Sized] Box<T>, (self, ser) => (**self).serialize(ser), self => (**self).bsatn_size_hint());
++impl_serialize!([T: Serialize + ?Sized] Rc<T>, (self, ser) => (**self).serialize(ser), self => (**self).bsatn_size_hint());
++impl_serialize!([T: Serialize + ?Sized] Arc<T>, (self, ser) => (**self).serialize(ser), self => (**self).bsatn_size_hint());
++impl_serialize!([T: Serialize + ?Sized] &T, (self, ser) => (**self).serialize(ser), self => (**self).bsatn_size_hint());
++impl_serialize!([] String, (self, ser) => ser.serialize_str(self), self => string_size(self));
++impl_serialize!([] LeanString, (self, ser) => ser.serialize_str(self), self => string_size(self));
+ impl_serialize!([T: Serialize] Option<T>, (self, ser) => match self {
+     Some(v) => ser.serialize_variant(0, Some("some"), v),
+     None => ser.serialize_variant(1, Some("none"), &()),
++}, self => match self {
++    Some(v) => v.bsatn_size_hint()?.checked_add(1),
++    None => Some(1),
+ });
+ impl_serialize!([T: Serialize, E: Serialize] Result<T, E>, (self, ser) => match self {
+     Ok(v) => ser.serialize_variant(0, Some("ok"), v),
+@@ -283,7 +335,22 @@ impl_serialize!([] ColSet, (self, ser) => {
+ #[cfg(feature = "blake3")]
+ impl_serialize!([] blake3::Hash, (self, ser) => self.as_bytes().serialize(ser));
+ 
+-impl_serialize!([] bytes::Bytes, (self, ser) => ser.serialize_bytes(self));
++impl Serialize for bytes::Bytes {
++    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
++        ser.serialize_bytes(self)
++    }
++
++    fn serialize_into_bsatn<W: crate::buffer::BufWriter>(
++        &self,
++        ser: crate::bsatn::Serializer<'_, W>,
++    ) -> Result<(), crate::bsatn::EncodeError> {
++        ser.shared_bytes(self)
++    }
++
++    fn bsatn_size_hint(&self) -> Option<usize> {
++        slice_size::<u8>(self)
++    }
++}
+ 
+ #[cfg(feature = "bytestring")]
+-impl_serialize!([] bytestring::ByteString, (self, ser) => ser.serialize_str(self));
++impl_serialize!([] bytestring::ByteString, (self, ser) => ser.serialize_str(self), self => string_size(self));
+diff --git a/crates/sats/tests/bsatn_bulk.rs b/crates/sats/tests/bsatn_bulk.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..799d23291908c9640bc553b9ab3015b046855570
+--- /dev/null
++++ b/crates/sats/tests/bsatn_bulk.rs
+@@ -0,0 +1,295 @@
++use spacetimedb_sats::{bsatn, de::Deserialize, i256, ser::Serialize, u256};
++
++#[test]
++fn numeric_arrays_match_scalar_wire_format() {
++    macro_rules! check {
++        ($ty:ty, $($value:expr),*) => {{
++            let values: &[$ty] = &[$($value),*];
++            let mut expected = (values.len() as u32).to_le_bytes().to_vec();
++            for v in values {
++                expected.extend(v.to_le_bytes());
++            }
++            assert_eq!(bsatn::to_len(values).unwrap(), expected.len());
++            assert_eq!(bsatn::to_vec(values).unwrap(), expected);
++
++            let mut buf = vec![0xff]; // Exercise unaligned payloads and a nonempty writer.
++            bsatn::to_writer(&mut buf, values).unwrap();
++            buf.push(0xaa);
++            let mut reader = &buf[1..];
++            let decoded: Vec<$ty> = bsatn::from_reader(&mut reader).unwrap();
++            assert_eq!(reader, [0xaa]);
++            // Compare bits, including NaN payloads and negative zero.
++            assert!(decoded.iter().map(|x| x.to_le_bytes()).eq(values.iter().map(|x| x.to_le_bytes())));
++            for end in 0..expected.len() {
++                assert!(bsatn::from_slice::<Vec<$ty>>(&expected[..end]).is_err());
++            }
++        }};
++    }
++    check!(u16,);
++    check!(i8, -128, 0, 127);
++    check!(u16, 0x1234, u16::MAX);
++    check!(i16, -1234, i16::MIN);
++    check!(u32, 0x1234_5678);
++    check!(i32, -1234, i32::MIN);
++    check!(u64, 1, u64::MAX);
++    check!(i64, -1, i64::MIN);
++    check!(u128, u128::MAX - 3);
++    check!(i128, i128::MIN + 17);
++    check!(u256, u256::MAX, u256::ONE);
++    check!(i256, i256::MIN, i256::MINUS_ONE);
++    check!(f32, -0.0, f32::from_bits(0x7fc0_0123));
++    check!(f64, -0.0, f64::from_bits(0xfff8_0000_0000_0001));
++    assert!(bsatn::from_slice::<Vec<u128>>(&u32::MAX.to_le_bytes()).is_err());
++    assert_eq!(
++        bsatn::from_slice::<Vec<bool>>(&[1, 0, 0, 0, 2]),
++        Err(bsatn::DecodeError::InvalidBool(2))
++    );
++}
++
++#[derive(Debug, PartialEq, Serialize, Deserialize)]
++#[sats(crate = spacetimedb_sats)]
++#[repr(C)]
++struct Dense {
++    a: i64,
++    b: u32,
++    c: f32,
++}
++
++#[derive(Debug, PartialEq, Serialize, Deserialize)]
++#[sats(crate = spacetimedb_sats)]
++#[repr(C)]
++struct Padded {
++    a: u8,
++    b: u64,
++}
++
++#[test]
++fn nested_products_match_wire_order_at_any_alignment() {
++    let expected = bsatn::to_vec(&(
++        vec![(-7_i64, 42_u32, -1.5_f32)],
++        vec![(3_u8, 9_u64)],
++        Some((2_i64, 3_u32, 4_f32)),
++    ))
++    .unwrap();
++    let value = (
++        vec![Dense { a: -7, b: 42, c: -1.5 }],
++        vec![Padded { a: 3, b: 9 }],
++        Some(Dense { a: 2, b: 3, c: 4.0 }),
++    );
++    type Rows = (Vec<Dense>, Vec<Padded>, Option<Dense>);
++    assert_eq!(bsatn::to_vec(&value).unwrap(), expected);
++    for offset in 0..8 {
++        let mut buf = vec![0xff; offset];
++        buf.extend(&expected);
++        assert_eq!(bsatn::from_slice::<Rows>(&buf[offset..]).unwrap(), value);
++    }
++    for end in 0..expected.len() {
++        assert!(bsatn::from_slice::<Rows>(&expected[..end]).is_err());
++    }
++}
++
++#[test]
++fn ordinary_products_and_sums_keep_scalar_wire_format() {
++    #[derive(Debug, PartialEq, Serialize, Deserialize)]
++    #[sats(crate = spacetimedb_sats)]
++    struct Fields {
++        x: u16,
++        y: i64,
++        enabled: bool,
++        label: String,
++        z: f32,
++        index: u8,
++    }
++    #[derive(Debug, PartialEq, Serialize, Deserialize)]
++    #[sats(crate = spacetimedb_sats)]
++    enum Packet<R> {
++        Empty,
++        Rows { rows: Box<[R]> },
++    }
++    let row = Fields {
++        x: 4097,
++        y: -17,
++        enabled: true,
++        label: "abc".into(),
++        z: -1.5,
++        index: 9,
++    };
++    let packet = Packet::Rows { rows: Box::new([row]) };
++    let mut wire = vec![1, 1, 0, 0, 0];
++    wire.extend(bsatn::to_vec(&(4097u16, -17i64, true, "abc", -1.5f32, 9u8)).unwrap());
++    assert_eq!(bsatn::to_vec(&packet).unwrap(), wire);
++    assert_eq!(bsatn::from_slice::<Packet<Fields>>(&wire).unwrap(), packet);
++    for end in 0..wire.len() {
++        assert!(bsatn::from_slice::<Packet<Fields>>(&wire[..end]).is_err());
++    }
++    wire[5 + 2 + 8] = 2;
++    assert_eq!(
++        bsatn::from_slice::<Packet<Fields>>(&wire),
++        Err(bsatn::DecodeError::InvalidBool(2))
++    );
++    assert_eq!(
++        bsatn::from_slice::<Packet<Fields>>(&[7]),
++        Err(bsatn::DecodeError::InvalidTag {
++            tag: 7,
++            sum_name: Some("Packet".into())
++        })
++    );
++}
++
++#[test]
++fn primitive_spelling_is_not_a_wire_layout_guarantee() {
++    #[allow(non_camel_case_types)]
++    type u32 = String;
++    #[derive(Debug, PartialEq, Serialize, Deserialize)]
++    #[sats(crate = spacetimedb_sats)]
++    struct Named {
++        id: u64,
++        value: u32,
++        flag: u8,
++    }
++
++    let row = Named {
++        id: 5,
++        value: "variable-width value".into(),
++        flag: 3,
++    };
++    let wire = bsatn::to_vec(&(row.id, row.value.as_str(), row.flag)).unwrap();
++    assert_eq!(bsatn::to_vec(&row).unwrap(), wire);
++    assert_eq!(bsatn::from_slice::<Named>(&wire).unwrap(), row);
++    let mut list = 9u32.to_le_bytes().to_vec();
++    list.extend(wire.repeat(9));
++    let rows = bsatn::from_slice::<Vec<Named>>(&list).unwrap();
++    assert!(rows.iter().all(|item| item == &row));
++    assert_eq!(bsatn::to_vec(&rows).unwrap(), list);
++}
++
++#[test]
++fn ordinary_numeric_rows_use_wire_width_not_rust_stride() {
++    #[derive(Debug, PartialEq, Deserialize, Serialize)]
++    #[sats(crate = spacetimedb_sats)]
++    struct Point {
++        layer: u8,
++        entity: u64,
++        x: i32,
++    }
++    let rows: Vec<_> = (0..17)
++        .map(|i| Point {
++            layer: 2,
++            entity: u64::MAX - i,
++            x: -(i as i32),
++        })
++        .collect();
++    let mut expected = (rows.len() as u32).to_le_bytes().to_vec();
++    for row in &rows {
++        expected.push(row.layer);
++        expected.extend(row.entity.to_le_bytes());
++        expected.extend(row.x.to_le_bytes());
++    }
++    assert_eq!(rows.bsatn_size_hint(), Some(expected.len()));
++    assert_eq!(bsatn::to_len(&rows).unwrap(), expected.len());
++    assert_eq!(bsatn::to_vec(&rows).unwrap(), expected);
++    let mut reused = vec![0x7f];
++    bsatn::to_writer(&mut reused, &rows).unwrap();
++    assert_eq!(reused[0], 0x7f);
++    assert_eq!(&reused[1..], expected);
++    let mut shared = bytes::BytesMut::from(&b"x"[..]);
++    bsatn::to_writer(&mut shared, &rows).unwrap();
++    assert_eq!(&shared[1..], expected);
++    let mut fixed_buf = vec![0xee; expected.len() + 3];
++    let mut dst = fixed_buf[1..].as_mut();
++    bsatn::to_writer(&mut dst, &rows).unwrap();
++    assert_eq!(dst, [0xee; 2]);
++    assert_eq!(&fixed_buf[1..1 + expected.len()], expected);
++    #[cfg(feature = "serde")]
++    {
++        let json = serde_json::to_value(spacetimedb_sats::serde::SerdeWrapper::from_ref(&rows)).unwrap();
++        assert_eq!(json.as_array().unwrap().len(), rows.len());
++        assert_eq!(json[0], serde_json::json!({"layer": 2, "entity": u64::MAX, "x": 0}));
++    }
++    assert_eq!(bsatn::from_slice::<Vec<Point>>(&expected).unwrap(), rows);
++    assert!(bsatn::from_slice::<Vec<Point>>(&expected[..expected.len() - 1]).is_err());
++
++    // A short scalar run should preserve field-specific errors and cursor position.
++    let mut partial = &expected[4..8];
++    let err = bsatn::from_reader::<Point>(&mut partial).unwrap_err();
++    assert_eq!(
++        err,
++        bsatn::DecodeError::BufferLength {
++            for_type: "u64",
++            expected: 8,
++            given: 3
++        }
++    );
++    assert_eq!(partial, &expected[5..8]);
++}
++
++#[test]
++fn unfinished_fixed_row_batch_is_not_published() {
++    use spacetimedb_sats::buffer::BufWriter;
++    fn check<B: BufWriter + AsRef<[u8]>>(mut dst: B) {
++        let fail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            dst.put_fixed_rows(&[1, 2, 3], |&n| {
++                assert!(n < 3);
++                [n; 7]
++            });
++        }));
++        assert!(fail.is_err());
++        dst.put_slice(&[42]);
++        assert_eq!(dst.as_ref(), [9, 42]);
++    }
++    check(vec![9]);
++    check(bytes::BytesMut::from(&[9][..]));
++}
++
++#[test]
++fn size_hints_do_not_scan_long_variable_width_lists() {
++    let small = vec![Some("a"), None, Some("bb")];
++    assert_eq!(small.bsatn_size_hint(), Some(bsatn::to_len(&small).unwrap()));
++    let large = vec!["abc"; 8192];
++    assert_eq!(large.bsatn_size_hint(), None);
++    let fixed = vec![3u64; 8192];
++    assert_eq!(fixed.bsatn_size_hint(), Some(4 + 8 * fixed.len()));
++}
++
++#[cfg(feature = "serde")]
++#[test]
++fn packed_arrays_keep_their_json_representation() {
++    use spacetimedb_sats::serde::SerdeWrapper;
++    let rows = vec![Dense { a: -7, b: 42, c: -1.5 }];
++    let json = serde_json::json!([{"a": -7, "b": 42, "c": -1.5}]);
++    assert_eq!(serde_json::to_value(SerdeWrapper::from_ref(&rows)).unwrap(), json);
++    assert_eq!(
++        serde_json::from_value::<SerdeWrapper<Vec<Dense>>>(json).unwrap().0,
++        rows
++    );
++    let numbers = vec![0x1234u32, 0xffff];
++    assert_eq!(
++        serde_json::to_value(SerdeWrapper::from_ref(&numbers)).unwrap(),
++        serde_json::json!([4660, 65535])
++    );
++}
++
++#[test]
++fn capacity_hint_is_advisory() {
++    struct BadHint;
++    impl Serialize for BadHint {
++        fn bsatn_size_hint(&self) -> Option<usize> {
++            Some(usize::MAX)
++        }
++
++        fn serialize<S: spacetimedb_sats::ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++            serializer.serialize_u32(42)
++        }
++    }
++    assert_eq!(bsatn::to_vec(&BadHint).unwrap(), 42u32.to_le_bytes());
++}
++
++#[cfg(target_pointer_width = "64")]
++#[test]
++fn oversized_element_count_fails_before_writing_a_prefix() {
++    // A slice of unit values can represent this count without allocating a payload.
++    let units = vec![(); u32::MAX as usize + 1];
++    let mut buf = vec![42];
++    assert!(bsatn::to_writer(&mut buf, &units).is_err());
++    assert_eq!(buf, [42]);
++}
+
+base-commit: cc291d421b232b355b945ba2f8e107d68a6eac71
