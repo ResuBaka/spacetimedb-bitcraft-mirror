@@ -356,8 +356,10 @@ Returns the value of a system variable.
   SET subscription_require_index = TRUE;
   ```
 
-  With the relevant setting enabled, `SELECT * FROM location_state` is allowed. A
-  filter such as `WHERE chunk_index = 5` is allowed if the optimized plan uses an
+  The index requirement permits a plain scan of one table, such as
+  `SELECT * FROM location_state`. Scan limits do not change its index eligibility.
+  The WebSocket query and subscription SQL grammar still does not accept a
+  `LIMIT` clause. A filter such as `WHERE chunk_index = 5` is allowed if the optimized plan uses an
   index, and rejected if it must filter a full table scan. An indexed join may
   read its driving table once and probe the other table by index for each row.
   This remains true with an indexed `WHERE` condition. Additional predicates can

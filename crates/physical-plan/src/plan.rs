@@ -1122,11 +1122,12 @@ impl PhysicalPlan {
         }
     }
 
-    /// Plain snapshots may scan their table. An index join may also enumerate
-    /// its driving input once; its lookup input is probed by index per row.
+    /// Plain snapshots may scan their table, with or without a row limit.
+    /// An index join may also enumerate its driving input once; its lookup
+    /// input is probed by index per row.
     pub fn requires_unindexed_scan(&self) -> bool {
         if let Self::TableScan(scan, _) = self {
-            return scan.limit.is_some() || scan.delta.is_some();
+            return scan.delta.is_some();
         }
         fn disallowed(plan: &PhysicalPlan, index_join_driver: bool) -> bool {
             match plan {
@@ -1867,6 +1868,17 @@ mod tests {
                 .unwrap()
                 .requires_unindexed_scan()
         };
+        // The WebSocket parser doesn't accept SQL LIMIT today. Exercise the
+        // optimized scan shape directly so the index policy remains independent.
+        let ProjectPlan::None(PhysicalPlan::TableScan(mut scan, label)) =
+            compile_select(parse_and_type_sub("SELECT * FROM location_state", &db).unwrap())
+                .optimize()
+                .unwrap()
+        else {
+            panic!("expected a plain table scan");
+        };
+        scan.limit = Some(10);
+        assert!(!PhysicalPlan::TableScan(scan, label).requires_unindexed_scan());
         for table in tables {
             let join = format!("SELECT location_state.* FROM location_state JOIN {table} ON {table}.entity_id = location_state.entity_id");
             assert!(!requires_scan(&join), "{join}");
